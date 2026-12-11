@@ -119,6 +119,29 @@ describe('要確認パネルを置く文書か', () => {
         expect(shouldShowTranscriptReviewPanel({ text: ORDINARY })).toBe(false);
     });
 
+    it('🔴 gemini-transcribe-1 の新規文書（review 無し）では 0 件合格と誤認させないためパネルを非表示にする', () => {
+        expect(shouldShowTranscriptReviewPanel({
+            text: '[00:00](#t=0) 話者分離なしの文字起こし本文。',
+            generatedByModel: 'Gemini Transcribe 1（話者分離なし・信頼度判定対象外）',
+        })).toBe(false);
+        expect(shouldShowTranscriptReviewPanel({
+            text: '[00:00](#t=0) 話者分離なしの文字起こし本文。',
+            generatedByModel: 'gemini-transcribe-1',
+        })).toBe(false);
+    });
+
+    it('過去の Azure 文書（generatedByModel が Azure・review あり/なし両方）は後方互換で引き続き表示する', () => {
+        expect(shouldShowTranscriptReviewPanel({
+            text: TRANSCRIPT,
+            generatedByModel: 'Azure 音声認識（バッチ）',
+            transcriptReview: review(),
+        })).toBe(true);
+        expect(shouldShowTranscriptReviewPanel({
+            text: TRANSCRIPT,
+            generatedByModel: 'Azure 音声認識（バッチ）',
+        })).toBe(true);
+    });
+
     it('処理中の仮本文には置かない', () => {
         expect(shouldShowTranscriptReviewPanel({ text: TRANSCRIPT, status: 'processing', transcriptReview: review() })).toBe(false);
         expect(shouldShowTranscriptReviewPanel(null)).toBe(false);

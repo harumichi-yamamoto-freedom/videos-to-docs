@@ -10,45 +10,37 @@
  * 中身を書き換えられたときに分割パイプラインの前提が崩れる。
  */
 import type { Prompt } from '@/lib/prompts';
+import { TRANSCRIBE_PROMPT_MODEL_LABEL } from '@/lib/transcribeApiContract';
 
 /**
  * 予約 ID。
  * 🔴 **名前で判定してはいけない。** 利用者が同名のプロンプトを作れてしまい、
- * そちらが分割パイプラインへ流れる（あるいは逆に流れなくなる）。
+ * そちらが非同期文字起こし経路へ流れる（あるいは逆に流れなくなる）。
  */
 export const TRANSCRIPT_PROMPT_ID = '__builtin_transcript__';
 
 export const TRANSCRIPT_PROMPT_NAME = '全文文字起こし';
 
 /**
- * 🔴 プレビュー版であることの断り（設計 §3.7・2026-09-04 東野裁定）。
- *
- * 主エンジンの `MAI-Transcribe-2` は **public preview で SLA が無い**。逐語:
- * "This preview is provided without a service-level agreement, and is not recommended for
- *  production workloads." 実測でも 408 / 503 `diarization_unavailable` / 500 / 接続断が出る。
- * 落ちたチャンクは Gemini へ回すので**本文は出る**が、時間がかかったり結果が揺れたりする。
- *
- * 🔴 **「不安定」とだけ書かない。** 何が起きうるかと、そのとき利用者が何をすればよいかまで書く
- * （§6.5「画面の案内は、画面にある操作と正本にある語だけで」）。
+ * 全文文字起こしを選ぶ場所に出す案内。
+ * 話者分離 OFF・自動信頼度判定対象外・非同期処理で時間がかかり得ることと、失敗時の打つ手を明記する。
  */
 export const TRANSCRIPT_PREVIEW_NOTICE =
-    '最新の文字起こしサービス（プレビュー版）を使っています。'
-    + '混み合っているときは時間がかかったり、一部の区間だけ精度が落ちることがあります。'
+    '話者分離は行わず、時刻リンク付きの全文文字起こしを非同期で作成します（自動の信頼度判定は対象外です）。'
+    + '長い録音は完了まで時間がかかったり、混み合っているときはエラーになることがあります。'
     + 'うまくいかないときは、少し時間をおいてからもう一度お試しください。';
 
 /**
  * 組み込みプロンプトの実体。
  *
- * `content` は使われない（分割パイプラインは `transcription_config` で指示するため、
- * プロンプト本文を送らない）。一覧に説明として出す文言として持たせている。
+ * `content` は API には送られない（`gemini-transcribe-1` の `transcription_config` で指示するため）。
+ * 一覧に説明として出す文言として持たせている。
  */
 export const TRANSCRIPT_PROMPT: Prompt = {
     id: TRANSCRIPT_PROMPT_ID,
     name: TRANSCRIPT_PROMPT_NAME,
-    content: '音声を分割して全文を文字起こしし、話者ラベルと時刻を付けた文書を作ります。',
-    // 🔴 表示用の名前。実際にどのエンジンが起こしたかはチャンクごとに変わる (設計 §3.7) ので、
-    //    ここに書いた値を「このモデルで起こした」という意味に使ってはいけない。
-    model: 'MAI-Transcribe-2',
+    content: '音声の全文を文字起こしし、時刻リンクを付けた文書を作ります（話者分離なし）。',
+    model: TRANSCRIBE_PROMPT_MODEL_LABEL,
     isDefault: false,
     ownerType: 'guest',
     ownerId: 'BUILTIN',

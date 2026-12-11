@@ -100,7 +100,7 @@ import {
     GENERATE_MAX_MEDIA_BYTES,
     GENERATE_SYNC_MAX_MEDIA_BYTES,
 } from '@/lib/generateApiContract';
-import { AZURE_BATCH_MAX_AUDIO_SEC } from '@/lib/azureBatchContract';
+import { TRANSCRIBE_MAX_AUDIO_SEC } from '@/lib/transcribeApiContract';
 import { TRANSCRIPT_PROMPT_ID } from '@/lib/transcriptPrompt';
 import type { RunBatchTranscriptionInput, RunBatchTranscriptionResult } from './batchTranscriptionClient';
 
@@ -1512,7 +1512,7 @@ describe('useVideoProcessing サイズ超過の失敗（変換し直して再試
             input.onSubmitted?.({ jobId: 'job-1', docId: 'doc-1' });
             return {
                 outcome: 'failed', success: false, jobId: 'job-1', docId: 'doc-1',
-                error: `音声が長すぎます（上限 ${Math.floor(AZURE_BATCH_MAX_AUDIO_SEC / 60)} 分）。分割してお試しください。`,
+                error: `音声が長すぎます（上限 ${Math.floor(TRANSCRIBE_MAX_AUDIO_SEC / 60)} 分）。分割してお試しください。`,
             };
         });
         const hook = useProcessingHarness([transcriptPrompt]);
@@ -1620,9 +1620,9 @@ describe('useVideoProcessing 提出に渡す音声長（実測を優先する）
     const submitWithServerGate = () =>
         batchMocks.runBatchTranscription.mockImplementation(
             async (input: RunBatchTranscriptionInput) => {
-                if (input.audioSec > AZURE_BATCH_MAX_AUDIO_SEC) {
+                if (input.audioSec > TRANSCRIBE_MAX_AUDIO_SEC) {
                     throw new Error(
-                        `音声が長すぎます（上限 ${Math.floor(AZURE_BATCH_MAX_AUDIO_SEC / 60)} 分）。分割してお試しください。`
+                        `音声が長すぎます（上限 ${Math.floor(TRANSCRIBE_MAX_AUDIO_SEC / 60)} 分）。分割してお試しください。`
                     );
                 }
                 input.onSubmitted?.({ jobId: 'job-1', docId: 'doc-1' });
@@ -1642,7 +1642,7 @@ describe('useVideoProcessing 提出に渡す音声長（実測を優先する）
 
     it('🔴 そのまま送られる 2時間30分の音声は、実測が渡るので提出が通る', async () => {
         // 推定だと 18000 秒（4時間超）になり、実際は 9000 秒
-        expect(estimateAudioSec(AS_IS_BLOB, '96k')).toBeGreaterThan(AZURE_BATCH_MAX_AUDIO_SEC);
+        expect(estimateAudioSec(AS_IS_BLOB, '96k')).toBeGreaterThan(TRANSCRIBE_MAX_AUDIO_SEC);
         durationMocks.measureMediaDurationSec.mockResolvedValue(9000);
         submitWithServerGate();
 
@@ -1653,7 +1653,7 @@ describe('useVideoProcessing 提出に渡す音声長（実測を優先する）
     });
 
     it('🔴 実測でも 4 時間を超える音声は、従来どおり提出の門で落ちる', async () => {
-        durationMocks.measureMediaDurationSec.mockResolvedValue(AZURE_BATCH_MAX_AUDIO_SEC + 1);
+        durationMocks.measureMediaDurationSec.mockResolvedValue(TRANSCRIBE_MAX_AUDIO_SEC + 1);
         submitWithServerGate();
 
         await runSubmit(useProcessingHarness([transcriptPrompt]), AS_IS_BLOB);

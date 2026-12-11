@@ -1,6 +1,6 @@
 /**
- * クライアント ⇄ サーバの契約（非同期バッチ文字起こし）。
- * 提出は短命に返り、状態確認で完了を拾う。同期チャンク方式の `/api/transcribe/chunk` を置き換える。
+ * クライアント ⇄ サーバの契約（非同期文字起こし・`gemini-transcribe-1` Interactions API）。
+ * 提出は短命に返り、状態確認のポーリングで完了を拾う。
  */
 
 export const TRANSCRIBE_SUBMIT_PATH = '/api/transcribe/submit';
@@ -11,7 +11,7 @@ export interface TranscribeSubmitRequest {
     storagePath: string;
     fileName: string;
     mimeType: string;
-    /** 音声長（秒）。クライアントの実測。Azure 上限（240分）判定に使う */
+    /** 音声長（秒）。クライアントの実測。時間上限（240分）判定と品質ゲート G8 に使う */
     audioSec: number;
     promptName: string;
     title?: string;
@@ -33,14 +33,14 @@ export type TranscribeStatusRequest =
 export type TranscribeJobPublicStatus = 'running' | 'succeeded' | 'failed';
 
 /**
- * 表示専用の進捗段階（設計 §A1・2026-09-05）。公開 status（running/succeeded/failed）とは別物で、
- * 「今どの段階か」を利用者に見せるための派生値。🔴 Azure は進捗パーセントを返さないので段階のみ。
- * - checking: 受付済み・Azure の有効状態をまだ観測していない
- * - queued: 最後の観測が NotStarted（開始待ち）
- * - transcribing: 最後の観測が Running（文字起こし中）
- * - importing: Azure Succeeded を観測し、結果取り込み中（終端確定はまだ）
+ * 表示専用の進捗段階（設計 §A1）。公開 status（running/succeeded/failed）とは別物で、
+ * 「今どの段階か」を利用者に見せるための派生値。進捗パーセントは返らないので段階のみ。
+ * - checking: 受付済み・上流の有効状態をまだ観測していない
+ * - queued: 開始待ち（旧 Azure 投影との互換のため段階型として維持）
+ * - transcribing: 上流が処理中（Interactions API `in_progress`）
+ * - importing: 上流が完了し、結果の検査・文書取り込み中（終端確定はまだ）
  * - completed / failed: サーバが文書とジョブを終端確定済み
- * 🔴 内部の finalizing は「取り込み中」ではない（開始待ちでも一時的に finalizing になる）。段階に使わない。
+ * 🔴 内部の finalizing は「取り込み中」ではない。段階に使わない。
  */
 export type TranscribeProgressStage =
     | 'checking' | 'queued' | 'transcribing' | 'importing' | 'completed' | 'failed';
@@ -55,7 +55,7 @@ export interface DocumentProcessingProgress {
     stageObservedAtMs?: number;
     /** 受付からの経過の近似起点（ジョブ作成時刻・ms） */
     jobCreatedAtMs?: number;
-    /** 音声長（秒・概算含む）。推定残り時間の後続版で使う */
+    /** 音声長（秒・概算含む） */
     audioSec?: number;
 }
 
@@ -66,7 +66,9 @@ export interface TranscribeStatusResponse {
     error?: string;
     /** 表示段階（設計 §A1）。終端 status を優先。旧サーバ応答では欠落し得る */
     stage?: TranscribeProgressStage;
-    /** 有効な Azure 観測の鮮度（ms）。HTTP 応答受信時刻とは区別する */
+    /** 有効な上流観測の鮮度（ms）。HTTP 応答受信時刻とは区別する */
+    statusCheckedAtMs?: number;
+    /** @deprecated 旧フィールド名（ローリング更新中の互換用）。新クライアントは statusCheckedAtMs を優先 */
     azureStatusCheckedAtMs?: number;
     /** 既存 job の値を公開（受付からの経過推定に使う）。旧データ・不正値は省略 */
     createdAtMs?: number;

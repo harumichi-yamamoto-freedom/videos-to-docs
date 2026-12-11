@@ -274,10 +274,11 @@ firebase deploy --only firestore:indexes --project "$PROJECT"
 | `NEXT_PUBLIC_FIREBASE_STORAGE_BUCKET` | 音声バケット (サーバもここから読む) | 公開 |
 | `NEXT_PUBLIC_FIREBASE_MESSAGING_SENDER_ID` | Firebase 設定 | 公開 |
 | `NEXT_PUBLIC_FIREBASE_APP_ID` | Firebase 設定 | 公開 |
-| `GEMINI_API_KEY` | Gemini API key。`/api/generate` だけが読む | **秘密 (サーバ専用)**。無いと 503 `not_configured` |
-| `FIREBASE_SERVICE_ACCOUNT_JSON` | サービスアカウント JSON (1 行 JSON か base64)。ID トークン検証・Storage 読取・`rateLimits` 更新に使う | **秘密 (サーバ専用)**。無いと ADC にフォールバック = Vercel では 503 |
+| `GEMINI_API_KEY` | Gemini API key。`/api/generate` と `/api/transcribe/*`（`gemini-transcribe-1`）の両方で共用 | **秘密 (サーバ専用)**。無いと 503 `not_configured` |
+| `FIREBASE_SERVICE_ACCOUNT_JSON` | サービスアカウント JSON (1 行 JSON か base64)。ID トークン検証・Storage 読取・`rateLimits` / `transcriptionJobs` 更新に使う | **秘密 (サーバ専用)**。無いと ADC にフォールバック = Vercel では 503 |
 
 - 設定場所: Vercel → Project → Settings → Environment Variables (Production / Preview 両方)。サーバ専用の 2 つは「Sensitive」にチェックを入れる (保存後に値を UI で読めなくなる)。
+- 旧 Azure 環境変数 (`AZURE_SPEECH_ENDPOINT` / `AZURE_SPEECH_KEY`) は `gemini-transcribe-1` 移行により不要。本番反映・動作確認後に Vercel から削除してよい。
 - 変更は**再デプロイしないと反映されない** (`NEXT_PUBLIC_` はビルド時に埋め込まれ、サーバ専用も Function の起動時に読まれる)。
 - **`NEXT_PUBLIC_GEMINI_API_KEY` は廃止** (#4)。残っていても読まれないが、値そのものが公開 JS に載っていた履歴があるので、削除と失効を §5.4 の手順で行う。
 - Gemini key のローテーション: §5.4。
