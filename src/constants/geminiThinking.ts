@@ -32,8 +32,20 @@ export const THINKING_LEVELS: GeminiThinkingLevelOption[] = [
 const DEFAULT_THINKING_LEVEL: GeminiThinkingLevel = 'default';
 const THINKING_LEVEL_IDS = new Set<string>(THINKING_LEVELS.map(level => level.id));
 
-// 思考レベル指定に対応するモデル世代。対応モデルが増えたら prefix を追加する。
-const THINKING_LEVEL_MODEL_PREFIXES = ['gemini-3.7-', 'gemini-3.8-'] as const;
+// 思考レベル指定（low / medium / high）に対応するモデル世代。対応モデルが増えたら prefix を追加する。
+// - Gemini 4 系（gemini-4-hydrogen / neon / carbon 等）: low / medium / high に対応
+//   （Hydrogen / Neon は xhigh も持つが、タイムアウト防止と全 Gemini 4 共通仕様のため low / medium / high を使用。
+//    default 時は UI 表示「標準（推奨）」に合わせ MEDIUM を明示送信する）
+// - Gemini 3.8 / 3.7 / 3.6 系、Gemini 3.1 Pro 系: low / medium / high に対応
+// - Gemini 3.5 Flash Lite: 既定 minimal（最速・最安）を維持するため思考レベル未指定のままにする
+// - Gemini 2.5 系: thinkingLevel 非対応（thinkingBudget 専用、送ると 400）
+const THINKING_LEVEL_MODEL_PREFIXES = [
+    'gemini-4-',
+    'gemini-3.8-',
+    'gemini-3.7-',
+    'gemini-3.6-',
+    'gemini-3.1-pro-',
+] as const;
 
 /**
  * Firestore/UI で扱う思考レベルを canonical な保存表現へ揃える。

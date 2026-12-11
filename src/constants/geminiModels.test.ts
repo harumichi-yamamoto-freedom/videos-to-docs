@@ -66,7 +66,7 @@ describe('geminiModels', () => {
         });
 
         it.each([
-            ['既知の具体的なモデル ID', 'gemini-2.5-flash'],
+            ['既知の具体的なモデル ID', 'gemini-4-hydrogen'],
             ['未知の具体的なモデル ID', 'future-gemini-model'],
             ['前後に空白のある未知の具体的なモデル ID', '  future-gemini-model  '],
         ])('%s は加工しない', (_name, model) => {
@@ -91,8 +91,13 @@ describe('geminiModels', () => {
             expect(resolveGeminiModel(model)).toBe(DEFAULT_GEMINI_MODEL);
         });
 
-        it('既知の具体的なモデル ID はそのまま返す', () => {
-            expect(resolveGeminiModel('gemini-2.5-flash')).toBe('gemini-2.5-flash');
+        it('既知の現行モデル ID はそのまま返す', () => {
+            expect(resolveGeminiModel('gemini-4-hydrogen')).toBe('gemini-4-hydrogen');
+            expect(resolveGeminiModel('gemini-4-neon')).toBe('gemini-4-neon');
+            expect(resolveGeminiModel('gemini-4-carbon')).toBe('gemini-4-carbon');
+            expect(resolveGeminiModel('gemini-3.8-flash')).toBe('gemini-3.8-flash');
+            expect(resolveGeminiModel('gemini-3.5-flash-lite')).toBe('gemini-3.5-flash-lite');
+            expect(resolveGeminiModel('gemini-2.5-flash-lite')).toBe('gemini-2.5-flash-lite');
         });
 
         it('未知の具体的なモデル ID は加工せずそのまま返す', () => {
@@ -103,8 +108,14 @@ describe('geminiModels', () => {
     });
 
     describe('getGeminiModelLabel', () => {
-        it('既知のモデル ID から表示用ラベルを返す', () => {
+        it('既知のモデル ID（旧モデル含む）から表示用ラベルを返す', () => {
+            expect(getGeminiModelLabel('gemini-4-hydrogen')).toBe('Gemini 4 Hydrogen');
+            expect(getGeminiModelLabel('gemini-4-neon')).toBe('Gemini 4 Neon');
+            expect(getGeminiModelLabel('gemini-4-carbon')).toBe('Gemini 4 Carbon');
+            expect(getGeminiModelLabel('gemini-3.8-flash')).toBe('Gemini 3.8 Flash');
+            // 過去文書の履歴・PDF 表示用に退役モデルもラベルを保持する
             expect(getGeminiModelLabel('gemini-2.5-flash')).toBe('Gemini 2.5 Flash');
+            expect(getGeminiModelLabel('gemini-2.5-pro')).toBe('Gemini 2.5 Pro');
             expect(getGeminiModelLabel('gemini-3.5-flash')).toBe('Gemini 3.5 Flash');
             expect(getGeminiModelLabel('gemini-3.7-flash')).toBe('Gemini 3.7 Flash');
         });
@@ -144,6 +155,9 @@ describe('geminiModels', () => {
             expect(getGeminiPricingLabelShort('gemini-3.7-flash')).toBe(
                 '入力 $0.75 / 出力 $3.75',
             );
+            expect(getGeminiPricingLabelShort('gemini-2.5-flash-lite')).toBe(
+                '入力 $0.10（音声 $0.30） / 出力 $0.40',
+            );
         });
 
         it('未知のモデルでは undefined を返す', () => {
@@ -173,23 +187,41 @@ describe('geminiModels', () => {
             }
         });
 
-        // 実測 (2026-09-03): gemini-3-pro-preview は 404 "no longer available" を返す。
-        // 選べる状態にしておくと、選んだ利用者は必ず変換に失敗する。
-        it('提供終了したモデルは選択肢に出さない', () => {
-            for (const retired of ['gemini-3-pro-preview']) {
+        // 公式 deprecations (2026-12-11): 終了・非推奨モデルは選択肢に出さない。
+        it('提供終了・非推奨モデルは選択肢に出さない', () => {
+            for (const retired of [
+                'gemini-4-argon',
+                'gemini-3.7-flash',
+                'gemini-3.5-flash',
+                'gemini-3-pro-preview',
+                'gemini-2.5-pro',
+                'gemini-2.5-flash',
+            ]) {
                 expect(GEMINI_MODEL_OPTIONS.some(o => o.value === retired)).toBe(false);
             }
         });
 
-        it('保存済みプロンプトに残った提供終了モデルは後継へ読み替える', () => {
-            // 読み替えないと、既存プロンプトが変換のたびに 404 になる
-            expect(resolveGeminiModel('gemini-3-pro-preview')).toBe('gemini-3.1-pro-preview');
-            // 読み替え先は実在する選択肢であること
-            expect(
-                GEMINI_MODEL_OPTIONS.some(o => o.value === resolveGeminiModel('gemini-3-pro-preview')),
-            ).toBe(true);
+        it('保存済みプロンプトに残った提供終了・非推奨モデルは現行の後継へ読み替える', () => {
+            // 読み替えないと、既存プロンプトが変換のたびに 404 や廃止モデル呼び出しになる
+            const retiredMappings: Array<[string, string]> = [
+                ['gemini-4-argon', 'gemini-4-carbon'],
+                ['gemini-3.7-flash', 'gemini-3.8-flash'],
+                ['gemini-3.5-flash', 'gemini-3.8-flash'],
+                ['gemini-3-pro-preview', 'gemini-3.1-pro-preview'],
+                ['gemini-2.5-pro', 'gemini-3.8-flash'],
+                ['gemini-2.5-flash', 'gemini-3.5-flash-lite'],
+            ];
+            for (const [retired, replacement] of retiredMappings) {
+                expect(resolveGeminiModel(retired)).toBe(replacement);
+                // 読み替え先は実在する選択肢であること
+                expect(
+                    GEMINI_MODEL_OPTIONS.some(o => o.value === replacement),
+                    `${retired} の読み替え先 ${replacement} が選択肢に存在すること`,
+                ).toBe(true);
+            }
             // 生きているモデルは素通し (読み替えが広がっていないこと)
             expect(resolveGeminiModel('gemini-3.1-pro-preview')).toBe('gemini-3.1-pro-preview');
+            expect(resolveGeminiModel('gemini-4-hydrogen')).toBe('gemini-4-hydrogen');
         });
     });
 });
@@ -218,11 +250,19 @@ describe('getModelComboboxKeyTransition', () => {
 });
 
 describe('思考レベルのモデル対応', () => {
-    it('現在の既定モデルと3.7系だけを対応として扱う', () => {
+    it('Gemini 4 系・3.8 Flash・3.1 Pro は対応、Flash Lite / 2.5 系は非対応として扱う', () => {
         expect(supportsThinkingLevel(GEMINI_DEFAULT_MODEL_SENTINEL)).toBe(true);
+        expect(supportsThinkingLevel('gemini-4-hydrogen')).toBe(true);
+        expect(supportsThinkingLevel('gemini-4-neon')).toBe(true);
+        expect(supportsThinkingLevel('gemini-4-carbon')).toBe(true);
+        expect(supportsThinkingLevel('gemini-3.8-flash')).toBe(true);
+        expect(supportsThinkingLevel('gemini-3.1-pro-preview')).toBe(true);
+        // 退役モデルも後継へ解決した上で対応可否を判定する
         expect(supportsThinkingLevel('gemini-3.7-flash')).toBe(true);
-        expect(supportsThinkingLevel('gemini-3.5-flash')).toBe(false);
-        expect(supportsThinkingLevel('gemini-2.5-pro')).toBe(false);
+        expect(supportsThinkingLevel('gemini-2.5-flash')).toBe(false);
+        // Flash Lite / 2.5 系は思考レベル指定の対象外
+        expect(supportsThinkingLevel('gemini-3.5-flash-lite')).toBe(false);
+        expect(supportsThinkingLevel('gemini-2.5-flash-lite')).toBe(false);
     });
 
     it('defaultを実際の挙動に合わせて標準（推奨）と表示する', () => {
@@ -261,7 +301,7 @@ describe('reducePromptCreateDraft', () => {
         });
         const unsupported = reducePromptCreateDraft(high, {
             type: 'modelChanged',
-            model: 'gemini-2.5-pro',
+            model: 'gemini-2.5-flash-lite',
         });
 
         expect(
@@ -284,7 +324,7 @@ describe('reducePromptCreateDraft', () => {
         });
         const unsupported = reducePromptCreateDraft(high, {
             type: 'modelChanged',
-            model: 'gemini-2.5-pro',
+            model: 'gemini-2.5-flash-lite',
         });
         const backToSupported = reducePromptCreateDraft(unsupported, {
             type: 'modelChanged',
@@ -316,7 +356,7 @@ describe('reducePromptEditSession', () => {
             id: 'prompt-id',
             name: SAVED_VALUES.title,
             content: SAVED_VALUES.content,
-            model: 'gemini-2.5-pro',
+            model: 'gemini-2.5-flash-lite',
             thinkingLevel: 'high',
             isDefault: false,
             ownerType: 'user',
@@ -397,7 +437,7 @@ describe('reducePromptEditSession', () => {
         });
         const unsupported = reducePromptEditSession(high, {
             type: 'modelChanged',
-            model: 'gemini-2.5-pro',
+            model: 'gemini-2.5-flash-lite',
         });
 
         expect(
@@ -424,12 +464,12 @@ describe('reducePromptEditSession', () => {
         // Saved on a model which cannot use a level at all.
         const savedUnsupported = createPromptEditSession({
             ...SAVED_VALUES,
-            model: 'gemini-2.5-pro',
+            model: 'gemini-2.5-flash-lite',
             thinkingLevel: 'default',
         });
         const onSupportedModel = reducePromptEditSession(savedUnsupported, {
             type: 'modelChanged',
-            model: 'gemini-3.7-flash',
+            model: 'gemini-4-hydrogen',
         });
         const picked = reducePromptEditSession(onSupportedModel, {
             type: 'thinkingLevelChanged',
@@ -437,7 +477,7 @@ describe('reducePromptEditSession', () => {
         });
         const backToSaved = reducePromptEditSession(picked, {
             type: 'modelChanged',
-            model: 'gemini-2.5-pro',
+            model: 'gemini-2.5-flash-lite',
         });
 
         // The retained 'high' is not shown and would not be saved, so the
@@ -452,18 +492,18 @@ describe('reducePromptEditSession', () => {
     it('非対応モデルを経由して戻すと保存済みの思考レベルへ戻りdirtyも解消する', () => {
         const savedHigh = createPromptEditSession({
             ...SAVED_VALUES,
-            model: 'gemini-3.7-flash',
+            model: 'gemini-4-hydrogen',
             thinkingLevel: 'high',
         });
         const unsupported = reducePromptEditSession(savedHigh, {
             type: 'modelChanged',
-            model: 'gemini-2.5-pro',
+            model: 'gemini-2.5-flash-lite',
         });
         expect(hasPromptEditChanges(unsupported)).toBe(true);
 
         const backToSupported = reducePromptEditSession(unsupported, {
             type: 'modelChanged',
-            model: 'gemini-3.7-flash',
+            model: 'gemini-4-hydrogen',
         });
 
         expect(backToSupported.draft.thinkingLevel).toBe('high');
@@ -471,48 +511,75 @@ describe('reducePromptEditSession', () => {
     });
 });
 
-describe('Gemini 3.8 Flash の追加と★の再基準化 (2026-09-03)', () => {
+describe('Gemini 4 世代の追加と★の再基準化 (2026-12-11)', () => {
     const stars = (value: string) => {
         const option = GEMINI_MODEL_OPTIONS.find(o => o.value === value);
         if (!option?.benchmark) throw new Error(`benchmark not found: ${value}`);
         return option.benchmark;
     };
 
-    it('3.8 Flash が先頭の選択肢かつ既定モデルで、ラベルとプロモ価格を持つ', () => {
-        expect(GEMINI_MODEL_OPTIONS[0].value).toBe('gemini-3.8-flash');
-        expect(DEFAULT_GEMINI_MODEL).toBe('gemini-3.8-flash');
-        expect(resolveGeminiModel('default')).toBe('gemini-3.8-flash');
-        expect(getGeminiModelLabel('gemini-3.8-flash')).toBe('Gemini 3.8 Flash');
-        expect(getGeminiPricingLabelShort('gemini-3.8-flash')).toBe('入力 $0.75 / 出力 $3.75');
+    it('Gemini 4 Hydrogen が先頭の選択肢かつ既定モデルで、Gemini 4 系 3 モデルが上位に並ぶ', () => {
+        expect(GEMINI_MODEL_OPTIONS.slice(0, 3).map(o => o.value)).toEqual([
+            'gemini-4-hydrogen',
+            'gemini-4-neon',
+            'gemini-4-carbon',
+        ]);
+        expect(DEFAULT_GEMINI_MODEL).toBe('gemini-4-hydrogen');
+        expect(resolveGeminiModel('default')).toBe('gemini-4-hydrogen');
+        expect(getGeminiModelLabel('gemini-4-hydrogen')).toBe('Gemini 4 Hydrogen');
+        expect(getGeminiPricingLabelShort('gemini-4-hydrogen')).toBe('入力 $1.50 / 出力 $7.50');
+        expect(getGeminiPricingLabelShort('gemini-4-neon')).toBe('入力 $3.00 / 出力 $15.00');
+        expect(getGeminiPricingLabelShort('gemini-4-carbon')).toBe('入力 $4.00 / 出力 $20.00');
     });
 
-    it('プロモ価格の注記は 3.7 と 3.8 の両方に付き、他には付かない', () => {
-        expect(hasIntroductoryPricing('gemini-3.7-flash')).toBe(true);
+    it('プロモ価格の注記は 3.8 Flash（および読み替え元の 3.7）に付き、Gemini 4 系や既定には付かない', () => {
         expect(hasIntroductoryPricing('gemini-3.8-flash')).toBe(true);
-        expect(hasIntroductoryPricing('gemini-3.5-flash')).toBe(false);
-        expect(hasIntroductoryPricing(DEFAULT_GEMINI_MODEL)).toBe(true);
+        expect(hasIntroductoryPricing('gemini-3.7-flash')).toBe(true);
+        expect(hasIntroductoryPricing('gemini-4-hydrogen')).toBe(false);
+        expect(hasIntroductoryPricing('gemini-4-neon')).toBe(false);
+        expect(hasIntroductoryPricing('gemini-4-carbon')).toBe(false);
+        expect(hasIntroductoryPricing('gemini-3.5-flash-lite')).toBe(false);
+        expect(hasIntroductoryPricing(DEFAULT_GEMINI_MODEL)).toBe(false);
     });
 
-    it('★は 3.8 Flash を最上位(5/5)として世代順に単調に下がる', () => {
-        expect(stars('gemini-3.8-flash')).toMatchObject({ recognitionQuality: 5, analysisQuality: 5 });
-        expect(stars('gemini-3.7-flash')).toMatchObject({ recognitionQuality: 5, analysisQuality: 4 });
-        expect(stars('gemini-3.5-flash')).toMatchObject({ recognitionQuality: 4, analysisQuality: 4 });
+    it('★は Gemini 4 Neon/Carbon を最上位(5/5)として世代・クラス順に単調に並ぶ', () => {
+        expect(stars('gemini-4-carbon')).toMatchObject({ recognitionQuality: 5, analysisQuality: 5 });
+        expect(stars('gemini-4-neon')).toMatchObject({ recognitionQuality: 5, analysisQuality: 5 });
+        expect(stars('gemini-4-hydrogen')).toMatchObject({ recognitionQuality: 5, analysisQuality: 4 });
+        expect(stars('gemini-3.8-flash')).toMatchObject({ recognitionQuality: 4, analysisQuality: 4 });
         expect(stars('gemini-3.1-pro-preview').analysisQuality).toBe(3);
-        expect(stars('gemini-2.5-pro').analysisQuality).toBe(2);
+        expect(stars('gemini-3.5-flash-lite').analysisQuality).toBe(2);
         expect(stars('gemini-2.5-flash-lite').analysisQuality).toBe(1);
-        const flashGenerations = ['gemini-3.8-flash', 'gemini-3.7-flash', 'gemini-3.5-flash', 'gemini-2.5-flash'];
-        for (let i = 1; i < flashGenerations.length; i += 1) {
-            expect(stars(flashGenerations[i]).analysisQuality).toBeLessThanOrEqual(stars(flashGenerations[i - 1]).analysisQuality);
-            expect(stars(flashGenerations[i]).recognitionQuality).toBeLessThanOrEqual(stars(flashGenerations[i - 1]).recognitionQuality);
+
+        // 世代順の単調性: 4 Hydrogen → 3.8 Flash → 3.5 Flash Lite → 2.5 Flash Lite
+        const mainstreamGenerations = [
+            'gemini-4-hydrogen',
+            'gemini-3.8-flash',
+            'gemini-3.5-flash-lite',
+            'gemini-2.5-flash-lite',
+        ];
+        for (let i = 1; i < mainstreamGenerations.length; i += 1) {
+            expect(stars(mainstreamGenerations[i]).analysisQuality).toBeLessThanOrEqual(
+                stars(mainstreamGenerations[i - 1]).analysisQuality,
+            );
+            expect(stars(mainstreamGenerations[i]).recognitionQuality).toBeLessThanOrEqual(
+                stars(mainstreamGenerations[i - 1]).recognitionQuality,
+            );
         }
-        // 「差が見える」錠: 3 モデル以上が両軸とも 5/5 で並ぶ状態には戻さない
-        const topTies = GEMINI_MODEL_OPTIONS.filter(o => o.benchmark?.recognitionQuality === 5 && o.benchmark?.analysisQuality === 5);
-        expect(topTies.map(o => o.value)).toEqual(['gemini-3.8-flash']);
+
+        // 「差が見える」錠: 3 モデル以上が両軸とも 5/5 で並ぶ状態にはしない
+        const topTies = GEMINI_MODEL_OPTIONS.filter(
+            o => o.benchmark?.recognitionQuality === 5 && o.benchmark?.analysisQuality === 5,
+        );
+        expect(topTies.map(o => o.value)).toEqual(['gemini-4-neon', 'gemini-4-carbon']);
     });
 
-    it('3.8 Flash の体感時間は 3.7 Flash と同じ★帯（同速度）', () => {
-        const s38 = stars('gemini-3.8-flash').estimatedSeconds;
-        const s37 = stars('gemini-3.7-flash').estimatedSeconds;
-        expect(Math.abs(s38 - s37)).toBeLessThanOrEqual(5);
+    it('Gemini 4 系は Hydrogen < Neon < Carbon の順に体感処理時間が長くなる', () => {
+        expect(stars('gemini-4-hydrogen').estimatedSeconds).toBeLessThan(
+            stars('gemini-4-neon').estimatedSeconds,
+        );
+        expect(stars('gemini-4-neon').estimatedSeconds).toBeLessThan(
+            stars('gemini-4-carbon').estimatedSeconds,
+        );
     });
 });

@@ -124,3 +124,28 @@ describe('Gemini 3.8 系の思考レベル対応 (2026-09-03)', () => {
         expect(resolveThinkingLevelForModel('high', 'gemini-3.80-flash')).toBeUndefined();
     });
 });
+
+describe('Gemini 4 系・3.1 Pro の思考レベル対応 (2026-12-11)', () => {
+    it.each([
+        'gemini-4-hydrogen',
+        'gemini-4-neon',
+        'gemini-4-carbon',
+        'gemini-3.1-pro-preview',
+    ])('%s は default/low/medium/high を正しく解決する', model => {
+        expect(resolveThinkingLevelForModel('default', model)).toBe('MEDIUM');
+        expect(resolveThinkingLevelForModel('low', model)).toBe('LOW');
+        expect(resolveThinkingLevelForModel('medium', model)).toBe('MEDIUM');
+        expect(resolveThinkingLevelForModel('high', model)).toBe('HIGH');
+    });
+
+    it('前方一致により将来の Gemini 4 系モデルにも適用する', () => {
+        expect(resolveThinkingLevelForModel('high', 'gemini-4-future-preview')).toBe('HIGH');
+    });
+
+    it('Flash Lite / 2.5 系 / 紛らわしい非対応 ID では undefined を返す', () => {
+        expect(resolveThinkingLevelForModel('high', 'gemini-3.5-flash-lite')).toBeUndefined();
+        expect(resolveThinkingLevelForModel('high', 'gemini-2.5-flash-lite')).toBeUndefined();
+        expect(resolveThinkingLevelForModel('high', 'gemini-4')).toBeUndefined();
+        expect(resolveThinkingLevelForModel('high', 'gemini-40-hydrogen')).toBeUndefined();
+    });
+});

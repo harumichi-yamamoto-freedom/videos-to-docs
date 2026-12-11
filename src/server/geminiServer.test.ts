@@ -92,11 +92,51 @@ describe('GeminiServerClient.generate — inline', () => {
         const client = new GeminiServerClient();
         const result = await client.generate({
             bytes: Buffer.from('x'), mimeType: 'audio/mpeg', fileName: 'a.mp3',
-            prompt: { ...prompt, model: 'gemini-2.5-flash', thinkingLevel: 'high' },
+            prompt: { ...prompt, model: 'gemini-2.5-flash-lite', thinkingLevel: 'high' },
         });
-        expect(result.usedModel).toBe('gemini-2.5-flash');
+        expect(result.usedModel).toBe('gemini-2.5-flash-lite');
         expect(result.thinkingLevel).toBe('unspecified');
         expect(doubles.generateContent.mock.calls[0][0]).not.toHaveProperty('config');
+    });
+
+    it.each([
+        ['gemini-4-hydrogen', 'low', 'LOW', 'SDK_LOW'],
+        ['gemini-4-neon', 'default', 'MEDIUM', 'SDK_MEDIUM'],
+        ['gemini-4-carbon', 'high', 'HIGH', 'SDK_HIGH'],
+    ] as const)('Gemini 4 系 (%s, %s) は thinkingConfig.thinkingLevel を付与して呼ぶ', async (model, level, expectedLevel, sdkEnum) => {
+        const client = new GeminiServerClient();
+        const result = await client.generate({
+            bytes: Buffer.from('x'), mimeType: 'audio/mpeg', fileName: 'a.mp3',
+            prompt: { ...prompt, model, thinkingLevel: level },
+        });
+        expect(result.usedModel).toBe(model);
+        expect(result.thinkingLevel).toBe(expectedLevel);
+        expect(doubles.generateContent.mock.calls[0][0]).toMatchObject({
+            model,
+            config: { thinkingConfig: { thinkingLevel: sdkEnum } },
+        });
+    });
+
+    it('退役モデルは現行の後継へ読み替えてから呼び出し、思考レベルも後継モデル基準で解決する', async () => {
+        const client = new GeminiServerClient();
+        const retiredFlash = await client.generate({
+            bytes: Buffer.from('x'), mimeType: 'audio/mpeg', fileName: 'a.mp3',
+            prompt: { ...prompt, model: 'gemini-2.5-flash', thinkingLevel: 'high' },
+        });
+        expect(retiredFlash.usedModel).toBe('gemini-3.5-flash-lite');
+        expect(retiredFlash.thinkingLevel).toBe('unspecified');
+        expect(doubles.generateContent.mock.calls[0][0]).not.toHaveProperty('config');
+
+        const retiredPro = await client.generate({
+            bytes: Buffer.from('x'), mimeType: 'audio/mpeg', fileName: 'a.mp3',
+            prompt: { ...prompt, model: 'gemini-2.5-pro', thinkingLevel: 'default' },
+        });
+        expect(retiredPro.usedModel).toBe('gemini-3.8-flash');
+        expect(retiredPro.thinkingLevel).toBe('MEDIUM');
+        expect(doubles.generateContent.mock.calls[1][0]).toMatchObject({
+            model: 'gemini-3.8-flash',
+            config: { thinkingConfig: { thinkingLevel: 'SDK_MEDIUM' } },
+        });
     });
 
     it('high は SDK_HIGH、video の MIME はそのまま渡し、空プロンプトは動画用既定文', async () => {

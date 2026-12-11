@@ -36,9 +36,9 @@ describe('ModelComparisonTable', () => {
         expect(targetLabels).toHaveLength(expectedRadioCount);
     });
 
-    it('mobile card表示と3.7 Flashのプロモ期限を示す', () => {
+    it('mobile card表示と3.8 Flashのプロモ期限を示す', () => {
         const markup = renderToStaticMarkup(
-            <ModelComparisonTable selectedModel="gemini-3.7-flash" />,
+            <ModelComparisonTable selectedModel="gemini-3.8-flash" />,
         );
 
         expect(markup).toContain('md:hidden');
@@ -67,13 +67,17 @@ describe('ModelComboboxSelect', () => {
     });
 });
 
-describe('ModelComparisonTable: 3.8 Flash と表幅 (2026-09-03)', () => {
-    it('3.8 Flash にもプロモ期限が付く（3.7・3.8・おまかせ→3.7 の 3 行 × mobile/desktop = 6 回）', () => {
+describe('ModelComparisonTable: Gemini 4 世代と表幅 (2026-12-11)', () => {
+    it('Gemini 4 系 3 モデルと既定のおまかせ表示を含み、プロモ期限は 3.8 Flash 行（mobile/desktop = 2 回）だけに付く', () => {
         const markup = renderToStaticMarkup(
-            <ModelComparisonTable selectedModel="gemini-3.8-flash" />,
+            <ModelComparisonTable selectedModel="default" />,
         );
+        expect(markup).toContain('おまかせ（現在: Gemini 4 Hydrogen）');
+        expect(markup).toContain('Gemini 4 Hydrogen');
+        expect(markup).toContain('Gemini 4 Neon');
+        expect(markup).toContain('Gemini 4 Carbon');
         expect(markup).toContain('Gemini 3.8 Flash');
-        const promoRows = ['gemini-3.7-flash', 'gemini-3.8-flash', 'default'].length;
+        const promoRows = ['gemini-3.8-flash'].length;
         expect(markup.match(/期限2026\/12\/31/g)).toHaveLength(promoRows * 2);
     });
 
