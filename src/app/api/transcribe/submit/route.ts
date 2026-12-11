@@ -1,18 +1,20 @@
 /**
- * POST /api/transcribe/submit — 非同期バッチ文字起こしの**提出**（設計 §3.7 改訂・2026-09-05）。
+ * POST /api/transcribe/submit — 非同期文字起こしの**提出**（`gemini-transcribe-1` / Interactions API `background: true`）。
  *
- * 短命な関数: 音声を分割せず、Azure バッチジョブを 1 本投げ、処理中の文書とジョブ状態を作って即返す。
- * 完了は /api/transcribe/status（poll）または webhook で拾う。Vercel 300 秒には当たらない。
+ * Firebase Storage 上の音声をストリームのまま Gemini Files API へ resumable upload（8 MiB チャンク・定数メモリ）し、
+ * Interactions API に `background: true`（話者分離なし・単語タイムスタンプあり）で 1 本のジョブを提出して即返す。
+ * 完了は `/api/transcribe/status` のポーリングで拾う。推論自体は非同期なので Vercel 300 秒上限に当たらない。
  *
- * 検査順: 本文 → 主体(401) → 所有権(403) → Azure 設定(503) → 音声長(400) → Storage 存在/サイズ(404/413)
- *        → 音声長とサイズの整合(400) → 時間あたり上限(429) → 署名URL → バッチ提出 → 文書/ジョブ作成 → 200。
- * 🔴 レートは **1 ジョブ 1 消費**（チャンク方式の最大 36 消費/商談を解消）。
+ * 検査順: 本文 → 主体(401) → 所有権(403) → Gemini キー(503) → 音声長(400) → Storage 存在/サイズ(404/413)
+ *        → 音声長とサイズの整合(400) → 時間あたり上限(429) → Files API ストリーム転送 → Interactions 提出
+ *        → 文書/ジョブ作成 → 200。
+ * 🔴 転送後に提出または DB 登録が失敗した場合は、Gemini 側のファイル・Interaction を即座に掃除する。
  */
 import { createLogger } from '@/lib/logger';
 import {
-    AZURE_BATCH_MAX_AUDIO_BYTES,
-    AZURE_BATCH_MAX_AUDIO_SEC,
-} from '@/lib/azureBatchContract';
+    TRANSCRIBE_MAX_AUDIO_BYTES,
+    TRANSCRIBE_MAX_AUDIO_SEC,
+} from '@/lib/transcribeApiContract';
 import type {
     TranscribeSubmitRequest,
     TranscribeSubmitResponse,
@@ -20,29 +22,26 @@ import type {
 } from '@/lib/transcribeBatchContract';
 import { resolveRequestSubject } from '@/server/auth';
 import { GenerateApiError } from '@/server/errors';
-import { getSignedReadUrl, isOwnedBySubject, parseStoragePath, statMedia } from '@/server/mediaSource';
+import { getGeminiApiKey } from '@/server/geminiServer';
+import { isOwnedBySubject, openMediaReadStream, parseStoragePath, statMedia } from '@/server/mediaSource';
 import { clientIpFromHeaders, enforceRateLimit } from '@/server/rateLimit';
-import { getAzureCredentials, submitBatchJob } from '@/server/azureBatchTranscribe';
+import {
+    cleanupGeminiResources,
+    submitGeminiTranscription,
+    uploadMediaStreamToGeminiFiles,
+} from '@/server/geminiBatchTranscribe';
 import { attachJobToDocument, createProcessingDocument } from '@/server/transcriptionDocument';
 import { createTranscriptionJob } from '@/server/transcriptionJob';
 
 export const runtime = 'nodejs';
-export const maxDuration = 60;
+export const maxDuration = 300;
 export const dynamic = 'force-dynamic';
 
 const logger = createLogger('api/transcribe/submit');
 
-/** Azure batch は完了まで最大24時間。長尺は内部再試行で音源取得が6時間を超え得るため、24時間有効にする。 */
-const SIGNED_URL_TTL_MS = 24 * 60 * 60 * 1000;
-
 /**
  * 申告された音声長（audioSec）の裏取りに使う、暗黙ビットレート（sizeBytes×8÷audioSec）の許容範囲。
- * 🔴 audioSec はクライアントの自己申告で、240 分上限の判定に使われる。実長は Azure の結果が正だが提出時には無いので、
- *    ここでは Storage 上の実サイズと釣り合わない申告だけを弾く（正確な長さの検証はしない・できない）。
- * 下限 8kbps: 実録音の最低水準（96kbps mono の 1 時間 ≈ 43MB）から見て十分に保守的。1MB を 4 時間と申告する型を止める。
- * 上限 20Mbps: 通常は変換後の MP3（64k〜192k）だが、試験的な「動画を直接送信」では動画ファイルがそのまま
- *    Storage に置かれる（1080p の h264 で数 Mbps）。それを弾かない余裕を持たせつつ、1GB を 1 秒と申告する型
- *    （= 8Gbps）は止める。
+ * 下限 8kbps / 上限 20Mbps。Storage 上の実サイズと極端に釣り合わない申告だけを弾く。
  */
 const MIN_IMPLIED_BITRATE_BPS = 8_000;
 const MAX_IMPLIED_BITRATE_BPS = 20_000_000;
@@ -95,6 +94,10 @@ export function validateSubmitBody(raw: unknown): TranscribeSubmitRequest {
 
 export async function POST(request: Request): Promise<Response> {
     const startedAt = Date.now();
+    let apiKey: string | undefined;
+    let uploadedFileName: string | undefined;
+    let submittedInteractionId: string | undefined;
+
     try {
         const body = validateSubmitBody(await request.json().catch(() => {
             throw invalid('リクエストの本文を読み取れませんでした。ページを再読み込みしてください。');
@@ -108,20 +111,18 @@ export async function POST(request: Request): Promise<Response> {
             throw new GenerateApiError('forbidden', 'このファイルを処理する権限がありません。');
         }
 
-        const credentials = getAzureCredentials();
-        if (!credentials) {
-            throw new GenerateApiError('not_configured', '文字起こしが設定されていません。管理者にお問い合わせください。');
+        // GEMINI_API_KEY の存在をレート消費・転送より前に確認する（503 not_configured）
+        apiKey = getGeminiApiKey();
+
+        // 音声長の上限（240 分・話者分離なしの gemini-transcribe-1 上限 8 時間の内側）
+        if (body.audioSec > TRANSCRIBE_MAX_AUDIO_SEC) {
+            throw invalid(`音声が長すぎます（上限 ${Math.floor(TRANSCRIBE_MAX_AUDIO_SEC / 60)} 分）。分割してお試しください。`);
         }
 
-        // 音声長の上限（Azure バッチ・話者分離有効時 240 分）
-        if (body.audioSec > AZURE_BATCH_MAX_AUDIO_SEC) {
-            throw invalid(`音声が長すぎます（上限 ${Math.floor(AZURE_BATCH_MAX_AUDIO_SEC / 60)} 分）。分割してお試しください。`);
-        }
+        // Storage 上のサイズ確認（500MB まで）
+        const media = await statMedia(body.storagePath, TRANSCRIBE_MAX_AUDIO_BYTES);
 
-        // Storage 上のサイズ確認（バッチは 1GB まで）
-        const media = await statMedia(body.storagePath, AZURE_BATCH_MAX_AUDIO_BYTES);
-
-        // 音声長の申告の裏取り（サイズと釣り合わない申告だけを弾く。実長の正は Azure の結果）
+        // 音声長の申告の裏取り
         const impliedBitrateBps = media.sizeBytes > 0 ? (media.sizeBytes * 8) / body.audioSec : null;
         if (impliedBitrateBps !== null
             && (impliedBitrateBps < MIN_IMPLIED_BITRATE_BPS || impliedBitrateBps > MAX_IMPLIED_BITRATE_BPS)) {
@@ -131,12 +132,24 @@ export async function POST(request: Request): Promise<Response> {
             throw invalid('音声の長さの情報がファイルと一致しません。ページを再読み込みして、もう一度お試しください。');
         }
 
-        // 🔴 1 ジョブ 1 消費。チャンク方式の「1 試行 1 消費（最大 36/商談）」を解消。
+        // 🔴 1 ジョブ 1 消費
         const rate = await enforceRateLimit(subject, clientIpFromHeaders(request.headers));
 
-        // Azure が音声を取得するための署名付き URL（音声バイトは Firebase→Azure 直行・Vercel は通らない）
-        const signedUrl = await getSignedReadUrl(body.storagePath, SIGNED_URL_TTL_MS);
-        const { selfUrl } = await submitBatchJob(signedUrl, credentials, `vtd:${parsed.name}`);
+        // Firebase Storage → Gemini Files API へ定数メモリでストリーム転送（resumable upload）
+        const stream = openMediaReadStream(body.storagePath);
+        const uploaded = await uploadMediaStreamToGeminiFiles({
+            stream,
+            sizeBytes: media.sizeBytes,
+            mimeType: body.mimeType,
+            displayName: `vtd:${parsed.name}`,
+            apiKey,
+            maxBytes: TRANSCRIBE_MAX_AUDIO_BYTES,
+        });
+        uploadedFileName = uploaded.fileName;
+
+        // Interactions API (background: true) で非同期提出
+        const submitted = await submitGeminiTranscription(uploaded.fileUri, uploaded.mimeType, apiKey);
+        submittedInteractionId = submitted.interactionId;
 
         // 文書を先に作り一覧へ即出す → ジョブ状態を残す（タブ非依存）
         const ownerType = subject.kind === 'user' ? 'user' : 'guest';
@@ -153,7 +166,8 @@ export async function POST(request: Request): Promise<Response> {
             ownerId: parsed.ownerId,
             ownerType,
             docId,
-            azureSelfUrl: selfUrl,
+            geminiInteractionId: submitted.interactionId,
+            geminiFileName: uploaded.fileName,
             audioSec: body.audioSec,
             storagePath: body.storagePath,
             promptName: body.promptName,
@@ -162,13 +176,21 @@ export async function POST(request: Request): Promise<Response> {
 
         console.log(JSON.stringify({
             event: 'transcribe.submit',
-            jobId, docId, audioSec: body.audioSec, subjectKind: subject.kind,
-            rateCount: rate.count, rateLimit: rate.limit, elapsedMs: Date.now() - startedAt,
+            jobId, docId, audioSec: body.audioSec, sizeBytes: media.sizeBytes,
+            subjectKind: subject.kind, rateCount: rate.count, rateLimit: rate.limit,
+            elapsedMs: Date.now() - startedAt,
         }));
 
         const response: TranscribeSubmitResponse = { jobId, docId };
         return jsonResponse(response, 200);
     } catch (error) {
+        // 転送・提出後に途中失敗したとき、Gemini 側のリソースが孤児にならないよう即座に掃除する
+        if (apiKey && (uploadedFileName || submittedInteractionId)) {
+            await cleanupGeminiResources({
+                ...(submittedInteractionId && { interactionId: submittedInteractionId }),
+                ...(uploadedFileName && { fileName: uploadedFileName }),
+            }, apiKey);
+        }
         if (error instanceof GenerateApiError) {
             logger.warn('submit を拒否/失敗', { code: error.code, status: error.status });
             return errorResponse(error);

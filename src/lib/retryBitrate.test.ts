@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { FileProcessingStatus } from '@/types/processing';
 import { GENERATE_SYNC_MAX_MEDIA_BYTES } from '@/lib/generateApiContract';
-import { AZURE_BATCH_MAX_AUDIO_SEC } from '@/lib/azureBatchContract';
+import { TRANSCRIBE_MAX_AUDIO_SEC } from '@/lib/transcribeApiContract';
 import {
     formatBitrateLabel,
     planRetryConversion,
@@ -96,7 +96,7 @@ describe('planRetryConversion: 変換を通っていなかったデータ', () =
         // 4時間の上界で 192k=345.6MB・128k=230.4MB は予算(190.5MiB)超、96k=172.8MB が収まる
         expect(plan200).toEqual({ kind: 'convert_as_is_input', bitrate: '96k' });
         const chosenKbps = Number.parseInt((plan200 as { bitrate: string }).bitrate, 10);
-        expect((chosenKbps * 1000 / 8) * AZURE_BATCH_MAX_AUDIO_SEC)
+        expect((chosenKbps * 1000 / 8) * TRANSCRIBE_MAX_AUDIO_SEC)
             .toBeLessThanOrEqual(GENERATE_SYNC_MAX_MEDIA_BYTES);
     });
 

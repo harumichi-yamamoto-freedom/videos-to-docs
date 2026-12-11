@@ -74,15 +74,13 @@ describe('withTranscriptPrompt — 一覧への差し込み', () => {
 });
 
 describe('組み込みプロンプトの素性', () => {
-    it('文字起こし専用モデルを指す（主エンジン）', () => {
-        // 🔴 これは表示用の名前でしかない。実際に起こしたエンジンはチャンクごとに変わり
-        //    (MAI が落ちたら Gemini・設計 §3.7)、その正は応答の `engine` である。
-        expect(TRANSCRIPT_PROMPT.model).toBe('MAI-Transcribe-2');
+    it('Gemini Transcribe 1（話者分離なし）を指す', () => {
+        expect(TRANSCRIPT_PROMPT.model).toBe('Gemini Transcribe 1（話者分離なし）');
     });
 
-    it('🔴 プレビュー版の断りが、起きうることと利用者の打つ手まで書いてある', () => {
-        // 「不安定です」だけだと、利用者は何をすればよいか分からない (§6.5)
-        expect(TRANSCRIPT_PREVIEW_NOTICE).toContain('プレビュー版');
+    it('🔴 全文文字起こしの案内が、話者分離なし・信頼度対象外と利用者の打つ手まで書いてある', () => {
+        expect(TRANSCRIPT_PREVIEW_NOTICE).toContain('話者分離は行わず');
+        expect(TRANSCRIPT_PREVIEW_NOTICE).toContain('信頼度判定は対象外');
         expect(TRANSCRIPT_PREVIEW_NOTICE).toContain('時間がかかったり');
         expect(TRANSCRIPT_PREVIEW_NOTICE).toContain('もう一度お試しください');
     });

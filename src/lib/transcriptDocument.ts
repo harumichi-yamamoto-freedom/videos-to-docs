@@ -24,7 +24,19 @@ export interface TranscriptCandidateDocument {
     transcription?: string;
     audioStoragePath?: string;
     status?: string;
+    generatedByModel?: string;
     transcriptReview?: TranscriptReview | null;
+}
+
+/**
+ * 句ごとの認識信頼度（confidence）を返さない文字起こしモデルか。
+ * `gemini-transcribe-1` で生成した新規文書は信頼度判定の対象外のため、
+ * 要確認パネルを非表示にし「0 件＝正確」と誤認させない（文書メタ情報の使用モデル欄で明示する）。
+ */
+export function isReviewUnsupportedTranscriptModel(generatedByModel?: string | null): boolean {
+    if (typeof generatedByModel !== 'string') return false;
+    const normalized = generatedByModel.trim();
+    return normalized === 'gemini-transcribe-1' || normalized.startsWith('Gemini Transcribe 1');
 }
 
 const bodyOf = (doc: TranscriptCandidateDocument): string | null =>
@@ -73,16 +85,19 @@ export function shouldEnableTranscriptUi(doc: TranscriptCandidateDocument | null
 }
 
 /**
- * 「要確認箇所」パネルを置く文書か（仕様 B3）。
+ * 「要確認箇所」パネルを置く文書か（仕様 B3 + 2026-12 gemini-transcribe-1 移行）。
  * - 処理中の仮本文には置かない（文字起こし結果ではない）
- * - `transcriptReview` を持つ完成文書には置く（候補 0 件・unavailable でも「評価済み／情報なし」を伝えるため）
- * - review の無い旧文書は、本文が文字起こし（時刻リンクあり）のときだけ「信頼度情報がありません」を置く。
- *   🔴 時刻リンクの無い通常の議事録には置かない（既存文書の見た目を変えない）
+ * - `transcriptReview` を持つ完成文書（過去の Azure 生成文書等）には置く（後方互換維持）
+ * - `gemini-transcribe-1` など信頼度判定対象外のモデルで生成した文書には置かない
+ *   （0 件合格と誤認させない。対象外である旨は文書メタ情報の使用モデル欄に示す）
+ * - review の無い旧 Azure 文字起こし文書は、本文が文字起こし（時刻リンクあり）のときだけ「信頼度情報がありません」を置く
+ * - 時刻リンクの無い通常の議事録には置かない（既存文書の見た目を変えない）
  */
 export function shouldShowTranscriptReviewPanel(doc: TranscriptCandidateDocument | null | undefined): boolean {
     if (!doc) return false;
     if (doc.status === 'processing') return false;
     if (doc.transcriptReview && typeof doc.transcriptReview === 'object') return true;
+    if (isReviewUnsupportedTranscriptModel(doc.generatedByModel)) return false;
     return hasTranscriptTimestampLinks(doc);
 }
 

@@ -2,7 +2,7 @@
 
 import React from 'react';
 import { estimateMaxRecordingMinutes, formatDurationJa } from '@/lib/inlineMediaBudget';
-import { AZURE_BATCH_MAX_AUDIO_SEC } from '@/lib/azureBatchContract';
+import { TRANSCRIBE_MAX_AUDIO_SEC } from '@/lib/transcribeApiContract';
 import { GENERATE_SYNC_MAX_MEDIA_BYTES } from '@/lib/generateApiContract';
 
 /**
@@ -11,7 +11,7 @@ import { GENERATE_SYNC_MAX_MEDIA_BYTES } from '@/lib/generateApiContract';
  * 本サービスの主用途は 2〜3 時間の営業商談。音声認識の用途では 96k で十分なので既定は 96k。
  *
  * 🔴 「扱える録音の長さ」は**どの用途でも安全な長さ**を出す。用途ごとに上限が違うため:
- *    - 全文文字起こし: 4 時間 (AZURE_BATCH_MAX_AUDIO_SEC)。サイズは 1GB まで許される。
+ *    - 全文文字起こし: 4 時間 (TRANSCRIBE_MAX_AUDIO_SEC)。サイズは 500MB まで許される。
  *    - 議事録などの文書生成: 200MB (GENERATE_SYNC_MAX_MEDIA_BYTES)。サーバが本文をメモリに載せるため。
  *    高いビットレートでは**サイズ側が先に効く**（128k で約3時間38分、192k で約2時間25分）。
  *    アップロード上限 (500MB) で計算すると全候補が「約4時間」と出てしまい、
@@ -20,7 +20,7 @@ import { GENERATE_SYNC_MAX_MEDIA_BYTES } from '@/lib/generateApiContract';
 export const DEFAULT_AUDIO_BITRATE = '96k';
 
 /** 画面に出す「扱える録音の長さ」の頭打ち = 全文文字起こしの時間上限（分）。 */
-const RECORDING_CAP_MIN = Math.floor(AZURE_BATCH_MAX_AUDIO_SEC / 60);
+const RECORDING_CAP_MIN = Math.floor(TRANSCRIBE_MAX_AUDIO_SEC / 60);
 
 /**
  * そのビットレートで**すべての用途が成立する**最長の録音（分）。

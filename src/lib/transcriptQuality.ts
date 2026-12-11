@@ -1,18 +1,17 @@
 /**
- * 全文文字起こし (gemini-3.5-transcribe / 分割前提) のチャンク単位 品質ゲート G1〜G8。
+ * 全文文字起こし (gemini-transcribe-1 / Interactions API) の品質ゲート G1〜G8。
  *
  * 実測の背景 (設計 §1.3 / §1.8 / §4、較正 `videos-to-docs_文字起こし品質ゲート較正_2026-09-03.md`):
  * 同一音声・同一設定でも結果が壊れる。しかも壊れ方の多くが `status: "completed"` を返す。
- * したがって `status` の確認だけでは不十分で、本文の構造・注釈の時刻・発話秒数から検査する必要がある。
+ * したがって `status` の確認だけでは不十分で、本文の構造・注釈の時刻から検査する必要がある。
  *
- * ここに置くのは副作用のない純関数だけ。API 呼び出し・再試行の制御は上位層 (設計 §4.3) の仕事。
+ * ここに置くのは副作用のない純関数だけ。API 呼び出し・再試行の制御は上位層の仕事。
  * 判定に使った実測値も一緒に返す — 再試行の判断とログに要るため。
  *
- * 🔴 **これらの検査は、リクエストが正しく組まれていることを前提とする。呼び出し側は preflight で
- * 設定が効いていることを assert すること。** `diarization_mode` と `timestamp_granularities` は
- * API 側で値が検証されず、綴りを間違えても 400 にならず「話者ラベルが全部 null」「注釈 0 件」が 200 で返る (実測)。
- * そのため G7 (話者が 1 種類のみ) と G8 (カバレッジ) が落ちたとき、原因が「モデルの失敗」なのか
- * 「呼び出し側の綴り間違い」なのかを、このモジュールだけでは区別できない。
+ * 🔴 **これらの検査は、リクエストが正しく組まれていることを前提とする。**
+ * `timestamp_granularities` 等は綴り間違い時に silent fail-open し得るため、
+ * 呼び出し側は `transcribeApiContract.ts` の定数・ビルダーを経由してリクエストを組むこと。
+ * 話者分離 OFF 時は `diarizationEnabled: false` を明示して G7 をスキップする。
  */
 import { deflateSync } from 'node:zlib';
 
@@ -478,8 +477,8 @@ export const evaluateChunkQuality = (
         });
     }
 
-    // G2: 空。20 分チャンクで 0 文字・status completed・エラーなしの実例がある
-    if (chunk.text.length === 0) {
+    // G2: 空。20 分チャンクで 0 文字・status completed・エラーなしの実例がある（空白のみも空として扱う）
+    if (chunk.text.trim().length === 0) {
         add({ gate: 'G2', severity: 'fail', reason: '本文が 0 文字', observed: 0, threshold: '> 0' });
     }
 
@@ -556,7 +555,9 @@ export const evaluateChunkQuality = (
             add({
                 gate: 'G8',
                 severity: 'fail',
-                reason: '単語タイムスタンプが有効なのに注釈が 0 本 — 話者ラベルも時刻シークも成立しない',
+                reason: diarizationEnabled
+                    ? '単語タイムスタンプが有効なのに注釈が 0 本 — 話者ラベルも時刻シークも成立しない'
+                    : '単語タイムスタンプが有効なのに注釈が 0 本 — 時刻リンクとシーク再生が成立しない',
                 observed: 0,
                 threshold: '> 0',
             });

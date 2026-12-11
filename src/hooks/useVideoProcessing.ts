@@ -127,7 +127,7 @@ const describeError = (error: unknown): string => {
  * 🔴 文言では判定しない。文言はサーバ側の都合でいつでも変わり
  *    (実際に「大きすぎます」→「上限 200MB を超えています」に変わった)、
  *    部分一致で分類すると変わった瞬間に静かに外れる。
- * 🔴 時間上限 (AZURE_BATCH_MAX_AUDIO_SEC) は別経路 (バッチ提出の 400) で、
+ * 🔴 時間上限 (TRANSCRIBE_MAX_AUDIO_SEC) は別経路 (バッチ提出の 400) で、
  *    このコードにも 413 にも当たらないため、ここには入ってこない。
  */
 export const isMediaTooLargeFailure = (
@@ -734,14 +734,14 @@ export const useVideoProcessing = (
                         // 段階（仕様 §A1）を処理欄へ届ける。%・チャンク数は無い。観測時刻と受信時刻は別に持つ
                         const applyBatchTick = (response: TranscribeStatusResponse) => {
                             const stage = stageFromStatusResponse(response);
+                            const observedAtMs = response.statusCheckedAtMs ?? response.azureStatusCheckedAtMs;
                             updateStatus(fileId, status => (status.batch?.promptId === promptId
                                 ? {
                                     ...status,
                                     batch: {
                                         ...status.batch,
                                         ...(stage && { stage }),
-                                        ...(response.azureStatusCheckedAtMs !== undefined
-                                            && { observedAtMs: response.azureStatusCheckedAtMs }),
+                                        ...(observedAtMs !== undefined && { observedAtMs }),
                                         lastCheckedAtMs: Date.now(),
                                     },
                                 }

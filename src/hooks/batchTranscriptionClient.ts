@@ -480,9 +480,10 @@ export function observationFromStatus(
     if (!response) return null;
     const stage = stageFromStatusResponse(response);
     if (!stage) return null;
+    const observedAtMs = response.statusCheckedAtMs ?? response.azureStatusCheckedAtMs;
     return {
         stage,
-        ...(response.azureStatusCheckedAtMs !== undefined && { observedAtMs: response.azureStatusCheckedAtMs }),
+        ...(observedAtMs !== undefined && { observedAtMs }),
         ...(response.createdAtMs !== undefined && { jobCreatedAtMs: response.createdAtMs }),
         source: 'status',
     };
@@ -565,7 +566,7 @@ export interface DocumentStatusWatchSnapshot {
     mode: DocumentStatusWatchMode;
     /** 最後に受け取った有効な status 応答（終端含む）。通信失敗では更新しない */
     lastResponse: TranscribeStatusResponse | null;
-    /** その応答をローカルで受信した時刻（ms）。Azure 観測時刻（azureStatusCheckedAtMs）とは別物 */
+    /** その応答をローカルで受信した時刻（ms）。上流の観測時刻（statusCheckedAtMs）とは別物 */
     lastResponseAtMs: number | null;
     /** 直近の確認失敗。成功で null に戻る */
     lastError: { message: string; httpStatus?: number } | null;

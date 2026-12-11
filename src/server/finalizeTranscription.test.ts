@@ -11,16 +11,17 @@ import {
     type ReviewCandidate,
     type TranscriptReview,
 } from '@/lib/transcriptReviewContract';
-import type { ParsedBatch } from './azureBatchTranscribe';
 import {
     buildTranscriptMarkdownFromBatch,
     buildTranscriptWithAnchors,
+    describeBatchModel,
     DOCUMENT_OVERHEAD_HEADROOM_BYTES,
     TRANSCRIPT_WITHOUT_TIMESTAMPS_NOTICE,
     FIRESTORE_MAX_DOCUMENT_BYTES,
     reviewFitsDocument,
     sourceTextHashOf,
     withParagraphAnchors,
+    type ParsedBatch,
 } from './finalizeTranscription';
 import { buildUnavailableReview } from './reviewCandidates';
 
@@ -125,6 +126,19 @@ describe('buildTranscriptWithAnchors', () => {
         expect(lines[3]).toBe('');
         expect(lines[4]).toBe('[00:05](#t=5) **spk:1** では始めます。資料をご覧ください。');
         expect([...phraseLineByIndex.entries()]).toEqual([[0, 1], [1, 1], [2, 3], [3, 5], [4, 5]]);
+    });
+
+    it('話者分離なし・段落化済み（preGroupedParagraphs: true）は各段落ごとに時刻リンクを切って出力する', () => {
+        const { markdown, phraseLineByIndex } = buildTranscriptWithAnchors(parsedOf([
+            phrase(0, '最初の段落です。', 0, 12, null),
+            phrase(1, '二番目の段落です。', 15, 28, null),
+        ], { speakers: 0, preGroupedParagraphs: true }));
+        expect(markdown).toBe('[00:00](#t=0) 最初の段落です。\n\n[00:15](#t=15) 二番目の段落です。');
+        expect([...phraseLineByIndex.entries()]).toEqual([[0, 1], [1, 3]]);
+    });
+
+    it('describeBatchModel は Gemini Transcribe 1（話者分離なし・信頼度判定対象外）を返す', () => {
+        expect(describeBatchModel()).toBe('Gemini Transcribe 1（話者分離なし・信頼度判定対象外）');
     });
 
     it('話者ラベルの無い句も段落として対応する', () => {

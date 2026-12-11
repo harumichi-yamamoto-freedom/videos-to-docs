@@ -11,7 +11,7 @@
  * ここは純関数だけを置く (状態も DOM も持たない)。候補と順序は `AUDIO_BITRATE_OPTIONS` が正。
  */
 import { AUDIO_BITRATE_OPTIONS } from '@/components/ConversionSettings';
-import { AZURE_BATCH_MAX_AUDIO_SEC } from '@/lib/azureBatchContract';
+import { TRANSCRIBE_MAX_AUDIO_SEC } from '@/lib/transcribeApiContract';
 import { parseBitrateKbps } from '@/lib/inlineMediaBudget';
 import type { FileProcessingStatus } from '@/types/processing';
 
@@ -97,7 +97,7 @@ export const planRetryConversion = ({
         // 実際の録音が短ければ余裕が出る側に外れる（安全側）
         const seconds = knownDurationSec !== undefined && knownDurationSec > 0
             ? knownDurationSec
-            : AZURE_BATCH_MAX_AUDIO_SEC;
+            : TRANSCRIBE_MAX_AUDIO_SEC;
         const options = candidatesIncludingCurrent(currentBitrate);
         if (options.length === 0) {
             return { kind: 'convert_as_is_input', bitrate: currentBitrate };

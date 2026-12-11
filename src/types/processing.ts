@@ -34,7 +34,7 @@ export type ProcessingFailedPhase =
 
 /**
  * 失敗の種別。今は「送るデータが上限を超えていた」だけを区別する。
- * 🔴 時間上限 (AZURE_BATCH_MAX_AUDIO_SEC) 超過はビットレートでは直らないので含めない。
+ * 🔴 時間上限 (TRANSCRIBE_MAX_AUDIO_SEC) 超過はビットレートでは直らないので含めない。
  */
 export type ProcessingFailureKind = 'too_large';
 
@@ -88,7 +88,7 @@ export interface BatchTranscriptionProgress {
     promptId: string;
     /** 最後に観測した表示段階。旧サーバ応答では更新されないことがある */
     stage?: TranscribeProgressStage;
-    /** 有効な Azure 観測の鮮度（サーバ時刻・ms） */
+    /** 有効な上流観測の鮮度（サーバ時刻・ms） */
     observedAtMs?: number;
     /** 最後に status 応答を受信したローカル時刻（ms） */
     lastCheckedAtMs?: number;

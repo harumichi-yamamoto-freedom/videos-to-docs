@@ -1,3 +1,4 @@
+import { Readable } from 'node:stream';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { GENERATE_MAX_MEDIA_BYTES, GENERATE_SYNC_MAX_MEDIA_BYTES } from '@/lib/generateApiContract';
 
@@ -16,12 +17,13 @@ vi.mock('./firebaseAdmin', () => ({
                 return [{ size: f.size ?? String(f.bytes.length), contentType: f.contentType }];
             },
             download: async () => [doubles.files.get(path)!.bytes],
+            createReadStream: () => Readable.from([doubles.files.get(path)!.bytes]),
         }),
     }),
 }));
 
 import {
-    downloadMedia, isOwnedBySubject, parseStoragePath, statMedia, syncGenerateTooLargeMessage,
+    downloadMedia, isOwnedBySubject, openMediaReadStream, parseStoragePath, statMedia, syncGenerateTooLargeMessage,
 } from './mediaSource';
 import { GenerateApiError } from './errors';
 
@@ -138,6 +140,16 @@ describe('statMedia / downloadMedia', () => {
         const info = await statMedia('audio/uid-1/small.mp3');
         await expect(downloadMedia(info, 99)).rejects.toMatchObject({ code: 'media_too_large', status: 413 });
         await expect(downloadMedia(info, 100)).resolves.toMatchObject({ sizeBytes: 100 });
+    });
+
+    it('openMediaReadStream は Storage の読み取りストリームを返す', async () => {
+        doubles.files.set('audio/uid-1/stream.mp3', { bytes: Buffer.from('stream-bytes'), contentType: 'audio/mpeg' });
+        const stream = openMediaReadStream('audio/uid-1/stream.mp3');
+        const chunks: Buffer[] = [];
+        for await (const chunk of stream) {
+            chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+        }
+        expect(Buffer.concat(chunks).toString()).toBe('stream-bytes');
     });
 
     it('文言はサイズを切り上げて出す (上限ちょうどに丸めて矛盾させない)', () => {

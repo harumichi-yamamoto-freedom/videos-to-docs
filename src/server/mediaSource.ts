@@ -73,7 +73,8 @@ const defaultTooLargeMessage: TooLargeMessage = (_sizeBytes, maxBytes) =>
 /**
  * 同期の文書生成の上限 (GENERATE_SYNC_MAX_MEDIA_BYTES) を超えたときの文。
  * 🔴 「アップロードできない」と誤読させないこと: このサイズでも **全文文字起こしは動く**
- *    (非同期バッチは署名 URL 経由で、サーバは本文をメモリに載せない)。止まるのは文書生成だけ。
+ *    (非同期文字起こしは Firebase Storage からストリーミングで Gemini Files API へ転送し、
+ *    サーバのメモリに全量を載せない)。止まるのは文書生成だけ。
  * サイズは切り上げる。切り捨てだと 200MB をわずかに超えたファイルが
  * 「約200MB で、上限 200MB を超えています」と矛盾して読める。
  */
@@ -91,7 +92,8 @@ const toSizeBytes = (value: unknown): number => {
  * 存在とサイズだけ確認する (本文は取らない)。無ければ 404、上限超なら 413。
  * 🔴 `maxBytes` と文言を渡せる。**上限は経路ごとに違う**:
  *    - 同期の文書生成 (Gemini): 200MB (GENERATE_SYNC_MAX_MEDIA_BYTES)。本文を丸ごとメモリに載せるため。
- *    - 非同期バッチ (Azure): 1GB (AZURE_BATCH_MAX_AUDIO_BYTES)。署名 URL を渡すだけなので大きくてよい。
+ *    - 非同期の全文文字起こし (Gemini Transcribe 1): 500MB (TRANSCRIBE_MAX_AUDIO_BYTES)。
+ *      ストリームのチャンク転送（定数メモリ）で Gemini Files API へ送るため 500MB まで安全に扱える。
  *    既定は Storage 側の上限 (GENERATE_MAX_MEDIA_BYTES = 500MB) ＝ storage.rules を超える物は無いという
  *    最後の網でしかない。経路の上限は呼び出し側が明示すること。
  */
@@ -117,18 +119,12 @@ export async function statMedia(
 }
 
 /**
- * Azure が音声を取得するための **署名付き読み取り URL** を作る（v4）。
- * 🔴 非同期バッチは音声を URL で受け取る。Firebase Storage の署名 URL を Azure が fetch する。
- *    鍵ではなく期限つきの URL なので、TTL を短く保つ（ジョブ完了までの数十分で十分）。
+ * Storage 上のファイルを読み取りストリームとして開く。
+ * 🔴 最大 500MB の音声を Vercel サーバ経由で Gemini Files API へ resumable upload するときに、
+ *    全量をメモリに載せず定数メモリ（チャンク単位）で流し切るために使う。
  */
-export async function getSignedReadUrl(storagePath: string, ttlMs: number): Promise<string> {
-    const file = getAdminBucket().file(storagePath);
-    const [url] = await file.getSignedUrl({
-        version: 'v4',
-        action: 'read',
-        expires: Date.now() + ttlMs,
-    });
-    return url;
+export function openMediaReadStream(storagePath: string): NodeJS.ReadableStream {
+    return getAdminBucket().file(storagePath).createReadStream();
 }
 
 /**
