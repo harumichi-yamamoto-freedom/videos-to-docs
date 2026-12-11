@@ -459,7 +459,7 @@ describe('DefaultPromptEditModal', () => {
         });
         const unsupported = Array.from(
             container.querySelectorAll<HTMLInputElement>(
-                'input[type="radio"][value="gemini-2.5-pro"]',
+                'input[type="radio"][value="gemini-2.5-flash-lite"]',
             ),
         ).find(input => !input.disabled);
         if (!unsupported) throw new Error('unsupported model option not found');
@@ -479,7 +479,7 @@ describe('DefaultPromptEditModal', () => {
         expect(onSave).toHaveBeenCalledWith({
             name: 'プロンプト',
             content: '本文',
-            model: 'gemini-2.5-pro',
+            model: 'gemini-2.5-flash-lite',
             thinkingLevel: 'default',
         });
     });

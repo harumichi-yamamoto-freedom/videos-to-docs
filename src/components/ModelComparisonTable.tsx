@@ -243,14 +243,14 @@ export const ModelComparisonTable: React.FC<ModelComparisonTableProps> = ({
                             <th
                                 scope="col"
                                 className="px-3 py-2 text-center font-semibold text-gray-700 whitespace-nowrap"
-                                title="動画・音声を聞き取り、視覚的内容を理解する力。FLEURS (音声書き起こし) / Video-MME / MMMU-Pro を相対評価。"
+                                title="動画・音声を聞き取り、視覚的・図表的内容を理解する力。公式モデルカードのマルチモーダル指標をもとに相対評価。"
                             >
                                 動画・音声の認識力
                             </th>
                             <th
                                 scope="col"
                                 className="px-3 py-2 text-center font-semibold text-gray-700 whitespace-nowrap"
-                                title="プロンプトに従って内容を分析・構造化して文書を生成する力。IFEval (指示追従) / MMMU-Pro / GPQA Diamond を相対評価。"
+                                title="プロンプトに従って内容を分析・構造化して文書を生成する力。推論・知識業務ベンチマーク（Artificial Analysis Intelligence Index 等）をもとに相対評価。"
                             >
                                 分析・出力品質
                             </th>
@@ -374,7 +374,7 @@ export const ModelComparisonTable: React.FC<ModelComparisonTableProps> = ({
                     ★は当サービス（音声・動画 → 文書化）での相対評価です。料金は標準階層・1Mトークンあたりです。
                 </div>
                 <div>
-                    体感時間は「2時間の音声入力（≒230Kトークン）→ A4 1〜2枚（≒3,000トークン）」を想定した推定値です。実測ではネットワークやサーバー状況で変動します。Pro 系は 200K超のロングコンテキスト料金が適用されます。
+                    体感時間は「2時間の音声入力（≒230Kトークン）→ A4 1〜2枚（≒3,000トークン）」を想定した推定値です。実測ではネットワークやサーバー状況で変動します。Gemini 4 系は 1M トークンまで一律単価、Pro 系は 200K 超のロングコンテキスト料金が適用されます。
                 </div>
             </div>
         </div>

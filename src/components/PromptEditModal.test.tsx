@@ -189,7 +189,7 @@ describe('PromptEditModal dirty確認', () => {
             );
         });
         await enterEditMode();
-        await selectModel('gemini-3.7-flash');
+        await selectModel('gemini-4-neon');
 
         await act(async () => {
             closeIconButton().focus();
@@ -260,7 +260,7 @@ describe('PromptEditModal dirty確認', () => {
             // A distinct id: the session is keyed by prompt id, so reusing the
             // beforeEach fixture's id would keep that session's draft.
             id: 'thinking-prompt-id',
-            model: 'gemini-3.7-flash',
+            model: 'gemini-4-hydrogen',
             thinkingLevel: 'high',
         };
 
@@ -278,13 +278,13 @@ describe('PromptEditModal dirty確認', () => {
         await enterEditMode();
         expect(thinkingLevelSelect().value).toBe('high');
 
-        await selectModel('gemini-2.5-pro');
+        await selectModel('gemini-2.5-flash-lite');
 
         expect(thinkingLevelSelect().value).toBe('default');
         expect(thinkingLevelSelect().disabled).toBe(true);
         expect(container.textContent).toContain('このモデルでは思考レベルを指定できません。');
 
-        await selectModel('gemini-3.7-flash');
+        await selectModel('gemini-4-hydrogen');
 
         expect(thinkingLevelSelect().value).toBe('high');
         expect(thinkingLevelSelect().disabled).toBe(false);
