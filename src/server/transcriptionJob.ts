@@ -19,6 +19,7 @@ import {
     type GeminiInteractionStatus,
 } from '@/lib/transcribeApiContract';
 import type { TranscriptReview } from '@/lib/transcriptReviewContract';
+import type { QualityGateId } from '@/lib/transcriptQuality';
 
 const logger = createLogger('server/transcriptionJob');
 
@@ -64,6 +65,69 @@ export const FINALIZE_LEASE_MS = 3 * 60 * 1000;
 
 export type TranscriptionJobProvider = 'gemini' | 'legacy_azure';
 
+/**
+ * 品質ゲート不合格時に `transcriptionJobs/{jobId}.qualityFailure` へ保存する診断メトリクス。
+ * 🔴 顧客データ保護: 本文・ファイル名・個人情報・自由記述テキストは一切含めず、
+ *    ゲート ID 配列と有限数値 / null だけを保存する。
+ * 🔴 Firestore は `undefined` を拒否するため、保存前に必ず `sanitizeQualityFailureDiagnostics` を通す。
+ */
+export interface QualityFailureDiagnostics {
+    failedGates: QualityGateId[];
+    warnedGates: QualityGateId[];
+    charCount: number;
+    unitCount: number;
+    uniqueUnitRatio: number | null;
+    minWindowUniqueUnitRatio: number | null;
+    maxConsecutiveUnits: number;
+    compressionRatio: number | null;
+    outOfRangeAnnotationCount: number;
+    wordCount: number;
+    droppedWords: number;
+    audioSec: number;
+}
+
+const VALID_QUALITY_GATE_IDS = new Set<QualityGateId>(['G1', 'G2', 'G3', 'G4', 'G5', 'G6', 'G7', 'G8']);
+
+const toFiniteNumber = (value: unknown, fallback = 0): number =>
+    typeof value === 'number' && Number.isFinite(value) ? value : fallback;
+
+const toNullableFiniteNumber = (value: unknown): number | null =>
+    typeof value === 'number' && Number.isFinite(value) ? value : null;
+
+const toQualityGateIds = (value: unknown): QualityGateId[] =>
+    Array.isArray(value)
+        ? value.filter((item): item is QualityGateId =>
+            typeof item === 'string' && VALID_QUALITY_GATE_IDS.has(item as QualityGateId))
+        : [];
+
+/**
+ * Firestore 書き込み前に `undefined`・`NaN`・`Infinity`・未許可キーを確実に排除する。
+ * 本文・ファイル名・個人情報が構造的型付け等で混入しても、許可した 12 項目だけを明示的に複製する。
+ */
+export function sanitizeQualityFailureDiagnostics(
+    input: Partial<QualityFailureDiagnostics> & Record<string, unknown>,
+): QualityFailureDiagnostics {
+    return {
+        failedGates: toQualityGateIds(input.failedGates),
+        warnedGates: toQualityGateIds(input.warnedGates),
+        charCount: toFiniteNumber(input.charCount),
+        unitCount: toFiniteNumber(input.unitCount),
+        uniqueUnitRatio: toNullableFiniteNumber(input.uniqueUnitRatio),
+        minWindowUniqueUnitRatio: toNullableFiniteNumber(input.minWindowUniqueUnitRatio),
+        maxConsecutiveUnits: toFiniteNumber(input.maxConsecutiveUnits),
+        compressionRatio: toNullableFiniteNumber(input.compressionRatio),
+        outOfRangeAnnotationCount: toFiniteNumber(input.outOfRangeAnnotationCount),
+        wordCount: toFiniteNumber(input.wordCount),
+        droppedWords: toFiniteNumber(input.droppedWords),
+        audioSec: toFiniteNumber(input.audioSec),
+    };
+}
+
+const parseQualityFailure = (raw: unknown): QualityFailureDiagnostics | undefined => {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+    return sanitizeQualityFailureDiagnostics(raw as Record<string, unknown>);
+};
+
 export interface TranscriptionJob {
     id: string;
     ownerId: string;
@@ -84,6 +148,8 @@ export interface TranscriptionJob {
     promptName: string;
     /** 失敗理由（利用者にも記録にも残す） */
     error?: string;
+    /** 品質ゲート不合格時の診断メトリクス（サーバ側診断専用・クライアント応答には含めない） */
+    qualityFailure?: QualityFailureDiagnostics;
     /** 話者数（話者分離 OFF の `gemini-transcribe-1` では 0） */
     speakers?: number;
     createdAtMs: number;
@@ -119,7 +185,12 @@ export type TerminalOutcome =
         /** 要確認候補（旧 Azure 互換のために型を残す。`gemini-transcribe-1` では省略し書かない） */
         review?: TranscriptReview;
     }
-    | { kind: 'failed'; reason: string };
+    | {
+        kind: 'failed';
+        reason: string;
+        /** 品質ゲート不合格時の診断メトリクス（本文・ファイル名・個人情報は含めない） */
+        qualityFailure?: QualityFailureDiagnostics;
+    };
 
 const db = (): Firestore => getAdminFirestore();
 
@@ -147,6 +218,7 @@ const parseJob = (id: string, data: FirebaseFirestore.DocumentData | undefined):
 
     const provider: TranscriptionJobProvider = geminiInteractionId ? 'gemini' : 'legacy_azure';
     const statusCheckedAtMs = toMs(data.statusCheckedAt) || toMs(data.azureStatusCheckedAt);
+    const qualityFailure = parseQualityFailure(data.qualityFailure);
 
     return {
         id,
@@ -162,6 +234,7 @@ const parseJob = (id: string, data: FirebaseFirestore.DocumentData | undefined):
         storagePath: String(data.storagePath ?? ''),
         promptName: String(data.promptName ?? ''),
         ...(typeof data.error === 'string' && { error: data.error }),
+        ...(qualityFailure !== undefined && { qualityFailure }),
         ...(typeof data.speakers === 'number' && { speakers: data.speakers }),
         ...(typeof data.importFailureCount === 'number' && Number.isFinite(data.importFailureCount)
             && { importFailureCount: data.importFailureCount }),
@@ -331,6 +404,11 @@ export async function commitTerminalOutcome(params: {
         } : {
             status: 'failed' satisfies TranscriptionJobStatus,
             error: outcome.reason,
+            ...(outcome.qualityFailure !== undefined && {
+                qualityFailure: sanitizeQualityFailureDiagnostics(
+                    outcome.qualityFailure as Partial<QualityFailureDiagnostics> & Record<string, unknown>,
+                ),
+            }),
             updatedAt,
         }, { merge: true });
         return 'committed';

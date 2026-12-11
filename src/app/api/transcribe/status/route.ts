@@ -41,6 +41,7 @@ import {
     type ParsedGeminiTranscription,
 } from '@/server/geminiBatchTranscribe';
 import {
+    buildQualityFailureDiagnostics,
     buildTranscriptMarkdownFromBatch,
     describeBatchModel,
     type ParsedBatch,
@@ -366,24 +367,20 @@ async function finalizeIfTerminal(job: TranscriptionJob): Promise<Response> {
     // 🔴 品質ゲート不合格（反復崩壊・空出力・時刻欠落・時刻暴走）は completed にせず failed にする
     if (!qualityReport.passed) {
         const reason = describeQualityGateFailure(qualityReport, parsed);
-        logger.warn('文字起こし品質ゲート不合格のため failed にする', {
-            jobId: job.id,
-            failedGates: qualityReport.failedGates,
-            warnedGates: qualityReport.warnedGates,
-            charCount: qualityReport.metrics.charCount,
-            maxConsecutiveUnits: qualityReport.metrics.maxConsecutiveUnits,
-            uniqueUnitRatio: qualityReport.metrics.uniqueUnitRatio,
-            compressionRatio: qualityReport.metrics.compressionRatio,
-            outOfRangeAnnotationCount: qualityReport.metrics.outOfRangeAnnotationCount,
+        const qualityFailure = buildQualityFailureDiagnostics(qualityReport, {
             wordCount: parsed.wordAnnotations.length,
             droppedWords: parsed.droppedWords,
             audioSec: parsed.audioSec,
+        });
+        logger.warn('文字起こし品質ゲート不合格のため failed にする', {
+            jobId: job.id,
+            ...qualityFailure,
         });
         const committed = await commitTerminalOutcome({
             jobId: job.id,
             docId: job.docId,
             expectedOwnerId: job.ownerId,
-            outcome: { kind: 'failed', reason },
+            outcome: { kind: 'failed', reason, qualityFailure },
         });
         if (committed === 'not_owner') return getCurrentPublicStatus(job.id);
         await cleanupGeminiResources(geminiResources, apiKey);

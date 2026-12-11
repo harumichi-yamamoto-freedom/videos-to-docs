@@ -21,9 +21,14 @@ import {
     TRANSCRIBE_MODEL_DISPLAY_LABEL,
     type TranscriptAnnotation,
 } from '@/lib/transcribeApiContract';
+import type { TranscriptQualityReport } from '@/lib/transcriptQuality';
 import type { TranscriptReview } from '@/lib/transcriptReviewContract';
 import { createLogger } from '@/lib/logger';
 import { measureReviewJsonBytes } from './reviewCandidates';
+import {
+    sanitizeQualityFailureDiagnostics,
+    type QualityFailureDiagnostics,
+} from './transcriptionJob';
 
 const logger = createLogger('server/finalizeTranscription');
 
@@ -301,4 +306,28 @@ export const reviewFitsDocument = (review: TranscriptReview, markdownBytes: numb
  */
 export function describeBatchModel(): string {
     return TRANSCRIBE_MODEL_DISPLAY_LABEL;
+}
+
+/**
+ * 品質ゲート不合格時に `transcriptionJobs.qualityFailure` へ保存する診断メトリクスを組み立てる。
+ * 本文・ファイル名・個人情報は一切含めず、ゲート ID と有限数値 / null のみに正規化する。
+ */
+export function buildQualityFailureDiagnostics(
+    report: TranscriptQualityReport,
+    stats: { wordCount: number; droppedWords: number; audioSec: number },
+): QualityFailureDiagnostics {
+    return sanitizeQualityFailureDiagnostics({
+        failedGates: report.failedGates,
+        warnedGates: report.warnedGates,
+        charCount: report.metrics.charCount,
+        unitCount: report.metrics.unitCount,
+        uniqueUnitRatio: report.metrics.uniqueUnitRatio,
+        minWindowUniqueUnitRatio: report.metrics.minWindowUniqueUnitRatio,
+        maxConsecutiveUnits: report.metrics.maxConsecutiveUnits,
+        compressionRatio: report.metrics.compressionRatio,
+        outOfRangeAnnotationCount: report.metrics.outOfRangeAnnotationCount,
+        wordCount: stats.wordCount,
+        droppedWords: stats.droppedWords,
+        audioSec: stats.audioSec,
+    });
 }

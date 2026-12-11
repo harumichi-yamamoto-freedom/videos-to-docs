@@ -78,14 +78,41 @@ export const OUTPUT_TOKEN_LIMIT_RATIO = 0.98;
 export const MAX_CONSECUTIVE_UNITS = 20;
 
 /**
- * G4: ユニーク率がこれ未満なら不合格。実測: 正常 0.893〜1.000 / 崩壊 0.000〜0.006 (149 倍の間隔)。
+ * G4: 全体ユニーク率がこれ未満なら不合格。
+ *
+ * 🔴 2026-12 改訂（80 分長尺の実測に基づく再較正）:
+ * 旧閾値 0.50 は 10 分チャンク前提（正常 0.893〜1.000 / 崩壊 0.000〜0.006）で較正されていた。
+ * 80 分 14 秒（4,813.76 秒・2,806 ユニット以上）の正常な実商談を一括文字起こししたところ、
+ * 各区間は 0.50〜0.71 と正常にもかかわらず自然な相槌の積み上がり（Heaps の法則）で全体ユニーク率が
+ * 0.4576 まで下がり誤検知した。
+ * 0.15 は正常長尺（80 分〜4 時間: 0.35〜0.50）と本物の反復崩壊（0.000〜0.006）の双方に十分な余裕があり、
+ * 局所的な反復崩壊は下の固定長スライディング窓 (`MIN_WINDOW_UNIQUE_UNIT_RATIO`) で捕捉する。
  */
-export const MIN_UNIQUE_UNIT_RATIO = 0.5;
+export const MIN_UNIQUE_UNIT_RATIO = 0.15;
 
 /**
  * G4 を適用する最小ユニット数。短い本文はユニークが偶然低く出るため、この数に満たなければ判定しない。
  */
 export const MIN_UNITS_FOR_UNIQUE_RATIO = 40;
+
+/**
+ * G4: 局所的な反復崩壊を検出するための固定長スライディング窓の幅（ユニット数）。
+ * 80 分（約 2,800 ユニット）のうち 200 ユニットはおよそ 5〜6 分に相当し、
+ * 全体ユニーク率が 0.40 以上残る「末尾 10 分だけ崩壊」のような局所崩壊を捕捉できる。
+ */
+export const UNIQUE_UNIT_WINDOW_SIZE = 200;
+
+/**
+ * G4: スライディング窓のスライド幅（ユニット数）。
+ * 末尾の余りで局所崩壊を取り逃さないよう、最終窓 `[length - windowSize, length]` も常に検査する。
+ */
+export const UNIQUE_UNIT_WINDOW_STEP = 50;
+
+/**
+ * G4: 固定長スライディング窓の最小ユニーク率がこれ未満なら局所的な反復崩壊として不合格。
+ * 実測の正常長尺では各区間 0.50〜0.71、反復崩壊では 0.000〜0.006。
+ */
+export const MIN_WINDOW_UNIQUE_UNIT_RATIO = 0.15;
 
 /**
  * G5: `len(utf8) / len(zlib) ` がこれを超えたら不合格。実測: 正常 2.70〜3.20 / 崩壊 75.99〜352.96。
@@ -180,6 +207,12 @@ export interface QualityGateOptions {
     maxConsecutiveUnits?: number;
     minUniqueUnitRatio?: number;
     minUnitsForUniqueRatio?: number;
+    /** G4: スライディング窓の最小ユニーク率の閾値。既定 0.15 */
+    minWindowUniqueUnitRatio?: number;
+    /** G4: スライディング窓の幅（ユニット数）。既定 200 */
+    uniqueUnitWindowSize?: number;
+    /** G4: スライディング窓のスライド幅（ユニット数）。既定 50 */
+    uniqueUnitWindowStep?: number;
     maxCompressionRatio?: number;
     /** @deprecated 旧 G6。判定には使わない (設計 §1.11) */
     minCharsPerSpeechSec?: number;
@@ -234,6 +267,11 @@ export interface TranscriptQualityMetrics {
     uniqueUnitCount: number;
     /** ユニーク数 ÷ ユニット数。ユニットが 0 なら null */
     uniqueUnitRatio: number | null;
+    /**
+     * G4: 固定長スライディング窓（既定 200 ユニット・50 ユニット刻み）での最小ユニーク率。
+     * ユニット数が窓幅未満なら null（全体ユニーク率のみで判定）。
+     */
+    minWindowUniqueUnitRatio: number | null;
     maxConsecutiveUnits: number;
     /** `len(utf8) / len(zlib.deflate(utf8))`。本文が空なら null */
     compressionRatio: number | null;
@@ -310,6 +348,33 @@ export const maxConsecutiveRun = (units: string[]): number => {
     return best;
 };
 
+/**
+ * 固定長スライディング窓での最小ユニーク率。
+ * ユニット数が `windowSize` 未満なら null（窓検査の対象外・全体ユニーク率のみで判定）。
+ * `step` ごとに窓を進めつつ、末尾の端数で局所崩壊を取り逃さないよう最終窓も必ず検査する。
+ */
+export const minSlidingWindowUniqueUnitRatio = (
+    units: readonly string[],
+    windowSize: number = UNIQUE_UNIT_WINDOW_SIZE,
+    step: number = UNIQUE_UNIT_WINDOW_STEP,
+): number | null => {
+    if (windowSize <= 0 || units.length < windowSize) return null;
+    const effectiveStep = Math.max(1, Math.floor(step));
+    const maxStart = units.length - windowSize;
+    let minRatio = 1;
+    let lastStart = -1;
+    for (let start = 0; start <= maxStart; start += effectiveStep) {
+        lastStart = start;
+        const ratio = new Set(units.slice(start, start + windowSize)).size / windowSize;
+        if (ratio < minRatio) minRatio = ratio;
+    }
+    if (lastStart < maxStart) {
+        const ratio = new Set(units.slice(maxStart, maxStart + windowSize)).size / windowSize;
+        if (ratio < minRatio) minRatio = ratio;
+    }
+    return minRatio;
+};
+
 /** UTF-8 バイト数 ÷ zlib 圧縮後バイト数。Python の `zlib.compress` と同じ zlib 形式・同じ既定レベル */
 export const compressionRatio = (text: string): number | null => {
     const raw = Buffer.from(text, 'utf8');
@@ -381,8 +446,11 @@ export const measureChunk = (
     options: QualityGateOptions = {},
 ): TranscriptQualityMetrics => {
     const outputTokenLimit = options.outputTokenLimit ?? chunk.outputTokenLimit ?? DEFAULT_OUTPUT_TOKEN_LIMIT;
+    const windowSize = options.uniqueUnitWindowSize ?? UNIQUE_UNIT_WINDOW_SIZE;
+    const windowStep = options.uniqueUnitWindowStep ?? UNIQUE_UNIT_WINDOW_STEP;
     const units = splitIntoUnits(chunk.text);
     const uniqueUnitCount = new Set(units).size;
+    const minWindowUniqueUnitRatio = minSlidingWindowUniqueUnitRatio(units, windowSize, windowStep);
     const endOffsets = chunk.annotations.map((annotation) => annotation.endOffsetSec);
     const lastAnnotationEndSec = endOffsets.length > 0 ? Math.max(...endOffsets) : null;
     const outOfRangeCeiling = chunk.audioSec * (options.maxCoverageRatio ?? MAX_COVERAGE_RATIO);
@@ -399,6 +467,7 @@ export const measureChunk = (
         unitCount: units.length,
         uniqueUnitCount,
         uniqueUnitRatio: units.length > 0 ? uniqueUnitCount / units.length : null,
+        minWindowUniqueUnitRatio,
         maxConsecutiveUnits: maxConsecutiveRun(units),
         compressionRatio: compressionRatio(chunk.text),
         charsPerSpeechSec: chunk.speechSec > 0 ? chunk.text.length / chunk.speechSec : null,
@@ -432,6 +501,8 @@ export const evaluateChunkQuality = (
     const maxCoverage = options.maxCoverageRatio ?? MAX_COVERAGE_RATIO;
     const minUniqueRatio = options.minUniqueUnitRatio ?? MIN_UNIQUE_UNIT_RATIO;
     const minUnitsForUnique = options.minUnitsForUniqueRatio ?? MIN_UNITS_FOR_UNIQUE_RATIO;
+    const minWindowUniqueRatio = options.minWindowUniqueUnitRatio ?? MIN_WINDOW_UNIQUE_UNIT_RATIO;
+    const uniqueUnitWindowSize = options.uniqueUnitWindowSize ?? UNIQUE_UNIT_WINDOW_SIZE;
     const maxRatio = options.maxCompressionRatio ?? MAX_COMPRESSION_RATIO;
     const maxSilentGap = options.maxSilentGapSec ?? MAX_SILENT_GAP_SEC;
     const maxOutOfRangeRatio = options.maxOutOfRangeAnnotationRatio ?? MAX_OUT_OF_RANGE_ANNOTATION_RATIO;
@@ -493,15 +564,43 @@ export const evaluateChunkQuality = (
         });
     }
 
-    // G4: ユニーク率。連続していない反復 (実発話と交互に出る型) はここでしか捕まらない
-    if (metrics.unitCount >= minUnitsForUnique && metrics.uniqueUnitRatio !== null && metrics.uniqueUnitRatio < minUniqueRatio) {
-        add({
-            gate: 'G4',
-            severity: 'fail',
-            reason: `ユニーク率 ${metrics.uniqueUnitRatio.toFixed(3)} (${metrics.uniqueUnitCount}/${metrics.unitCount}) — 反復崩壊`,
-            observed: metrics.uniqueUnitRatio,
-            threshold: minUniqueRatio,
-        });
+    // G4: ユニーク率（全体 ＋ 固定長スライディング窓）。
+    //     連続していない反復（実発話と交互に出る型）や長尺の局所崩壊はここで捕まえる。
+    //     ユニット数が窓幅未満のときは minWindowUniqueUnitRatio が null となり全体ユニーク率のみで判定する。
+    if (metrics.unitCount >= minUnitsForUnique) {
+        const overallFailed = metrics.uniqueUnitRatio !== null && metrics.uniqueUnitRatio < minUniqueRatio;
+        const windowFailed =
+            metrics.minWindowUniqueUnitRatio !== null && metrics.minWindowUniqueUnitRatio < minWindowUniqueRatio;
+
+        if (overallFailed && windowFailed && metrics.uniqueUnitRatio !== null && metrics.minWindowUniqueUnitRatio !== null) {
+            add({
+                gate: 'G4',
+                severity: 'fail',
+                reason:
+                    `全体ユニーク率 ${metrics.uniqueUnitRatio.toFixed(3)} (${metrics.uniqueUnitCount}/${metrics.unitCount})・` +
+                    `窓最小ユニーク率 ${metrics.minWindowUniqueUnitRatio.toFixed(3)} (窓幅 ${uniqueUnitWindowSize}) — 反復崩壊`,
+                observed: metrics.uniqueUnitRatio,
+                threshold: minUniqueRatio,
+            });
+        } else if (overallFailed && metrics.uniqueUnitRatio !== null) {
+            add({
+                gate: 'G4',
+                severity: 'fail',
+                reason: `ユニーク率 ${metrics.uniqueUnitRatio.toFixed(3)} (${metrics.uniqueUnitCount}/${metrics.unitCount}) — 反復崩壊`,
+                observed: metrics.uniqueUnitRatio,
+                threshold: minUniqueRatio,
+            });
+        } else if (windowFailed && metrics.minWindowUniqueUnitRatio !== null) {
+            add({
+                gate: 'G4',
+                severity: 'fail',
+                reason:
+                    `窓最小ユニーク率 ${metrics.minWindowUniqueUnitRatio.toFixed(3)} ` +
+                    `(窓幅 ${uniqueUnitWindowSize} ユニット・全体 ${metrics.uniqueUnitRatio?.toFixed(3) ?? 'n/a'}) — 局所的な反復崩壊`,
+                observed: metrics.minWindowUniqueUnitRatio,
+                threshold: minWindowUniqueRatio,
+            });
+        }
     }
 
     // G5: 圧縮率 (副検査)。読点区切りの反復のように G3 が見逃した実例を実際に捕まえた

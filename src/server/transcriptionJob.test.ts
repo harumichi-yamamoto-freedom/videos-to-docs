@@ -48,7 +48,9 @@ import {
     getTranscriptionJob,
     getTranscriptionJobByDocId,
     recordUpstreamObservation,
+    sanitizeQualityFailureDiagnostics,
     updateTranscriptionJob,
+    type QualityFailureDiagnostics,
     type TerminalOutcome,
 } from './transcriptionJob';
 import type { GeminiInteractionStatus } from '@/lib/transcribeApiContract';
@@ -389,11 +391,103 @@ describe('commitTerminalOutcome', () => {
         expect(docWrite).not.toHaveProperty('transcriptReview');
     });
 
-    it('失敗でも文書を消さず理由本文を残し、ジョブも同じトランザクションで失敗にする', async () => {
+    it('失敗でも文書を消さず理由本文を残し、ジョブも同じトランザクションで失敗にする（qualityFailure 未指定時はキーを書かない）', async () => {
         await expect(commitTerminalOutcome(terminalParams(failureOutcome))).resolves.toBe('committed');
         expect(doubles.jobs.get(DOC_PATH)).toMatchObject({
             status: 'failed', transcription: expect.stringContaining(failureOutcome.reason),
         });
         expect(doubles.jobs.get(JOB_PATH)).toMatchObject({ status: 'failed', error: failureOutcome.reason });
+        const jobWrite = doubles.set.mock.calls.find((call) => call[0].id === JOB_PATH)?.[1] as Record<string, unknown>;
+        expect(jobWrite).not.toHaveProperty('qualityFailure');
+    });
+
+    it('🔴 品質ゲート失敗の診断メトリクス qualityFailure を transcriptionJobs のみに保存し、transcriptions 文書には混ぜない', async () => {
+        const qualityFailure: QualityFailureDiagnostics = {
+            failedGates: ['G4'],
+            warnedGates: ['G8'],
+            charCount: 12000,
+            unitCount: 2800,
+            uniqueUnitRatio: 0.4175,
+            minWindowUniqueUnitRatio: 0.01,
+            maxConsecutiveUnits: 2,
+            compressionRatio: 5.22,
+            outOfRangeAnnotationCount: 1,
+            wordCount: 9500,
+            droppedWords: 0,
+            audioSec: 4813.76,
+        };
+        await expect(commitTerminalOutcome(terminalParams({
+            kind: 'failed',
+            reason: '反復崩壊',
+            qualityFailure,
+        }))).resolves.toBe('committed');
+
+        const docWrite = doubles.set.mock.calls.find((call) => call[0].id === DOC_PATH)?.[1] as Record<string, unknown>;
+        const jobWrite = doubles.set.mock.calls.find((call) => call[0].id === JOB_PATH)?.[1] as Record<string, unknown>;
+        expect(docWrite).not.toHaveProperty('qualityFailure');
+        expect(jobWrite.qualityFailure).toEqual(qualityFailure);
+
+        // Firestore 互換: 書き込みペイロードのどこにも undefined が混入しない
+        const assertNoUndefined = (value: unknown): void => {
+            expect(value).not.toBeUndefined();
+            if (Array.isArray(value)) {
+                value.forEach(assertNoUndefined);
+            } else if (value && typeof value === 'object') {
+                for (const v of Object.values(value)) assertNoUndefined(v);
+            }
+        };
+        assertNoUndefined(jobWrite);
+
+        await expect(getTranscriptionJob(JOB_ID)).resolves.toMatchObject({
+            status: 'failed',
+            error: '反復崩壊',
+            qualityFailure,
+        });
+    });
+
+    it('🔴 Firestore 対策: undefined・NaN・Infinity や未許可キー（本文・ファイル名等）が渡っても安全に正規化し排除する', async () => {
+        const dirty = {
+            failedGates: ['G2', 'INVALID_GATE'],
+            warnedGates: undefined,
+            charCount: Number.NaN,
+            unitCount: undefined,
+            uniqueUnitRatio: undefined,
+            minWindowUniqueUnitRatio: Number.POSITIVE_INFINITY,
+            maxConsecutiveUnits: Number.NEGATIVE_INFINITY,
+            compressionRatio: Number.NaN,
+            outOfRangeAnnotationCount: undefined,
+            wordCount: 0,
+            droppedWords: undefined,
+            audioSec: 120,
+            text: '秘匿すべき本文',
+            fileName: 'secret.mp3',
+        } as unknown as QualityFailureDiagnostics;
+
+        const sanitized = sanitizeQualityFailureDiagnostics(dirty as Partial<QualityFailureDiagnostics> & Record<string, unknown>);
+        expect(sanitized).toEqual({
+            failedGates: ['G2'],
+            warnedGates: [],
+            charCount: 0,
+            unitCount: 0,
+            uniqueUnitRatio: null,
+            minWindowUniqueUnitRatio: null,
+            maxConsecutiveUnits: 0,
+            compressionRatio: null,
+            outOfRangeAnnotationCount: 0,
+            wordCount: 0,
+            droppedWords: 0,
+            audioSec: 120,
+        });
+        expect(sanitized).not.toHaveProperty('text');
+        expect(sanitized).not.toHaveProperty('fileName');
+        for (const v of Object.values(sanitized)) expect(v).not.toBeUndefined();
+
+        await expect(commitTerminalOutcome(terminalParams({
+            kind: 'failed',
+            reason: '空出力',
+            qualityFailure: dirty,
+        }))).resolves.toBe('committed');
+        const jobWrite = doubles.set.mock.calls.find((call) => call[0].id === JOB_PATH)?.[1] as Record<string, unknown>;
+        expect(jobWrite.qualityFailure).toEqual(sanitized);
     });
 });
