@@ -16,7 +16,7 @@ import {
     TRANSCRIBE_MODEL_DISPLAY_LABEL,
     type GeminiInteractionStatus,
 } from '@/lib/transcribeApiContract';
-import { NORMAL_LONG_TRANSCRIPT } from '@/lib/transcriptQuality.fixtures';
+import { NORMAL_80MIN_SALES_TALK, NORMAL_LONG_TRANSCRIPT } from '@/lib/transcriptQuality.fixtures';
 import type { TranscribeJobPublicStatus, TranscribeProgressStage } from '@/lib/transcribeBatchContract';
 
 const documentDb = vi.hoisted(() => ({
@@ -393,7 +393,64 @@ describe('POST /api/transcribe/status（ポーリング・品質ゲート・確�
         const body = await res.json();
         expect(body.status).toBe('failed');
         expect(body.error).toContain('繰り返し');
+        // クライアント応答・transcriptions 文書契約は変えない（qualityFailure を漏らさない）
+        expect(body).not.toHaveProperty('qualityFailure');
         expect(documentDb.data?.status).toBe('failed');
+        expect(documentDb.data).not.toHaveProperty('qualityFailure');
+        // transcriptionJobs に診断メトリクス（数値とゲート ID のみ・undefined なし）が保存される
+        expect(documentDb.jobData?.qualityFailure).toEqual({
+            failedGates: ['G3', 'G4', 'G5'],
+            warnedGates: [],
+            charCount: repeatedText.length,
+            unitCount: 200,
+            uniqueUnitRatio: 1 / 200,
+            minWindowUniqueUnitRatio: 1 / 200,
+            maxConsecutiveUnits: 200,
+            compressionRatio: expect.any(Number),
+            outOfRangeAnnotationCount: 0,
+            wordCount: 200,
+            droppedWords: 0,
+            audioSec: 600,
+        });
+        for (const value of Object.values(documentDb.jobData?.qualityFailure as Record<string, unknown>)) {
+            expect(value).not.toBeUndefined();
+        }
+        expect(cleanupGeminiResources).toHaveBeenCalledTimes(1);
+    });
+
+    it('🔴 80 分級長尺の正常商談（全体ユニーク率 ≒ 0.45・各窓 ≧ 0.50）が status 経路で G4 誤検知されず成功する', async () => {
+        const longAudioSec = 4813.76;
+        const longJob: TranscriptionJob = { ...runningJob, audioSec: longAudioSec };
+        documentDb.jobData = { ...documentDb.jobData, audioSec: longAudioSec };
+        vi.mocked(getTranscriptionJob).mockResolvedValueOnce(longJob);
+        vi.mocked(claimJobForFinalize).mockResolvedValueOnce({ ...longJob, status: 'finalizing' });
+
+        const units = NORMAL_80MIN_SALES_TALK.split('。').filter((u) => u.length > 0);
+        const stepSec = (longAudioSec - 5) / units.length;
+        const words = units.map((u, i) => ({
+            type: 'word_info',
+            text: `${u}。`,
+            start_offset: `${(i * stepSec).toFixed(2)}s`,
+            end_offset: `${((i + 1) * stepSec).toFixed(2)}s`,
+        }));
+        vi.mocked(getGeminiInteraction).mockResolvedValueOnce({
+            status: 'completed',
+            errorCodes: [],
+            raw: {
+                status: 'completed',
+                steps: [{
+                    type: 'model_output',
+                    content: [{ type: 'text', text: NORMAL_80MIN_SALES_TALK, annotations: words }],
+                }],
+            },
+        });
+
+        const res = await statusPOST(req({ jobId: 'job-1' }));
+        expect(res.status).toBe(200);
+        expect((await res.json()).status).toBe('succeeded');
+        expect(documentDb.data?.status).toBe('completed');
+        expect(documentDb.jobData).toMatchObject({ status: 'succeeded', speakers: 0 });
+        expect(documentDb.jobData).not.toHaveProperty('qualityFailure');
         expect(cleanupGeminiResources).toHaveBeenCalledTimes(1);
     });
 
@@ -408,6 +465,21 @@ describe('POST /api/transcribe/status（ポーリング・品質ゲート・確�
         const body = await res.json();
         expect(body.status).toBe('failed');
         expect(body.error).toContain('文字を認識できませんでした');
+        expect(body).not.toHaveProperty('qualityFailure');
+        expect(documentDb.jobData?.qualityFailure).toEqual({
+            failedGates: ['G2', 'G8'],
+            warnedGates: [],
+            charCount: 0,
+            unitCount: 0,
+            uniqueUnitRatio: null,
+            minWindowUniqueUnitRatio: null,
+            maxConsecutiveUnits: 0,
+            compressionRatio: null,
+            outOfRangeAnnotationCount: 0,
+            wordCount: 0,
+            droppedWords: 0,
+            audioSec: 600,
+        });
         expect(cleanupGeminiResources).toHaveBeenCalledTimes(1);
     });
 

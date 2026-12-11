@@ -229,9 +229,9 @@ const stripPunctuation = (unit: string): string =>
 
 /**
  * 崩壊 3: 反復が実発話と**交互**に出る型。
- * 正常本文から相槌と重複を除いた実発話プールを作り、その 1 文ごとに `はい。ええ。` を挟む。
+ * 正常本文から相槌と重複を除いた実発話プールを作り、その 1 文ごとに `はい。ええ。` × 4（8 ユニット）を挟む。
  * 🔴 これで**同一ユニットは 1 度も連続しない** (最長連続 1) ため G3 は素通りし、
- * 圧縮率も 3.76 と閾値 8.0 の内側に収まるので G5 も素通りする。**捕まえられるのは G4 (ユニーク率 0.336) だけ。**
+ * 圧縮率も閾値 8.0 の内側に収まるので G5 も素通りする。**捕まえられるのは G4 (ユニーク率 ≒ 0.11) だけ。**
  * G3 と G4 の片方だけにしてはいけない、という設計判断の証人。
  */
 export const buildAlternatingRepetitionText = (source: string): string => {
@@ -244,8 +244,110 @@ export const buildAlternatingRepetitionText = (source: string): string => {
         seen.add(normalized);
         pool.push(trimmed);
     }
-    return pool.map((sentence) => `はい。ええ。${sentence}。`).join('');
+    return pool.map((sentence) => `はい。ええ。はい。ええ。はい。ええ。はい。ええ。${sentence}。`).join('');
 };
 
-/** 実測 3,970 文字・圧縮率 3.76・ユニーク率 0.336・最長連続 1 */
+/** 実測 圧縮率 < 8.0・ユニーク率 ≒ 0.11・最長連続 1（G4 のみが捕捉） */
 export const COLLAPSE_ALTERNATING_REPETITION = buildAlternatingRepetitionText(NORMAL_LONG_TRANSCRIPT);
+
+/** 80 分級長尺の合成商談で使う自然な相槌・定型応答プール（架空の合成語彙） */
+const LONG_TALK_BACKCHANNELS = [
+    'はい', 'ええ', 'そうですね', 'なるほど', '承知しました', 'ありがとうございます',
+    'えー', 'あの', 'えっと', 'そうですか', '分かりました', 'お願いします',
+    'うーん', 'あー', 'たしかに', '大丈夫です', '問題ありません', '助かります',
+    'なるほどですね', 'かしこまりました', 'はい承知しました', 'そういうことですね',
+    'そちらでお願いします', '確認してみます', '一旦それで進めます',
+];
+
+const SYNTH_TIMES = [
+    '今朝', '昨日', '明日', '今週', '来週', '月末', '月初', '金曜', '水曜', '木曜',
+    '火曜', '月曜', '午後', '午前', '夕方', '期初', '期末', '上期', '下期', '来期',
+    '十日', '二十日', '翌日', '年内', '年明', '導入時', '切替時', '更新時', '調査時',
+];
+
+const SYNTH_ACTORS = [
+    '総務', '営業', '技術', '情シス', '管理', '経理', '現場', '購買', '運用', '保守',
+    '企画', '品管', '広報', '法務', '拠点', '支社', '本社', '事務局', '設計', '施設',
+    '人事', '財務', '開発', '監査', '顧客', '代理店', '取引先', '窓口', '担当者', '責任者',
+    '部長', '課長', '係長',
+];
+
+const SYNTH_MODIFIERS = [
+    '新規', '既存', '現行', '次期', '仮', '正式', '追加', '変更', '削減', '拡充',
+    '個別', '一括', '月次', '年次', '定例', '臨時', '緊急', '優先', '標準', '特例',
+    '一次', '二次', '最終', '暫定', '試算', '確定', '予備', '本体', '付帯', '共通',
+    '専用', '複数', '単独', '全体', '部分', '詳細', '概要',
+];
+
+const SYNTH_OBJECTS = [
+    '見積', '電波', '窓口', '報告', '稟議', '当番', '登録', '説明会', '契約', '工事',
+    '撤去', '回線', '入館', '機器', '表計算', '図面', '予備機', '障害', '権限', '保存',
+    '端末', '監査', '請求', '引継', '回覧', '検証', '特約', '納期', '切替', '台数',
+    '単価', '予算', '仕様', '構成', '手順', '書式', '名簿', '日程', '会場', '資料',
+    '費用', '期間', '条件', '範囲', '品質', '安全', '速度', '容量', '料金', '保守網',
+    '拠点網', '運用案', '改善策',
+];
+
+const SYNTH_VERBS = [
+    '確認済', '整理中', '要相談', '送付予定', '再試算', '洗出し', '調整中', '比較中',
+    '承認待', '見積中', '共有済', '検討中', '配布済', '明文化', '見直し', '精査中',
+    '合意済', '保留中', '完了済', '着手済', '差替え', '反映済', '提示済', '了承済',
+    '試運転', '棚卸し', '切分け', '引取り', '前倒し', '後ろ倒し', '確定済',
+];
+
+/**
+ * 正常 5: 80 分級長尺の合成商談（約 2,800 ユニット・全体ユニーク率 ≒ 0.45・各 200 ユニット窓 ≧ 0.50）。
+ *
+ * 🔴 2026-12 の 80 分 14 秒（4,813.76 秒・2,806 ユニット）実音声で起きた G4 偽陽性の合成再現:
+ * 各区間は新しい話題と多様な相槌で 0.50〜0.71 のユニーク率を保つ一方、80 分全体では同じ相槌が
+ * 積み上がる（Heaps の法則）ため全体ユニーク率が 0.45 前後に下がる。
+ * 短い独立語彙を疑似乱数で組み合わせることで圧縮率も実データの正常域（< 8.0）に収まる。
+ */
+export const buildNormalLongSalesTalk = (totalUnits = 2800): string => {
+    const units: string[] = [];
+    let state = 20261211;
+    const nextRand = (): number => {
+        state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+        return state;
+    };
+    let distinctIdx = 0;
+    let backchannelIdx = 0;
+    for (let i = 0; i < totalUnits; i += 1) {
+        // 44% を固有の商談発話、56% を 25 種の自然な相槌にする:
+        // 全体ユニーク率 ≒ (0.44 * 2800 + 25) / 2800 ≒ 0.449、
+        // 任意の 200 ユニット窓では (88 + 25) / 200 ≒ 0.565（≧ 0.50）になる。
+        if (i % 25 < 11) {
+            const time = SYNTH_TIMES[nextRand() % SYNTH_TIMES.length];
+            const actor = SYNTH_ACTORS[nextRand() % SYNTH_ACTORS.length];
+            const mod = SYNTH_MODIFIERS[nextRand() % SYNTH_MODIFIERS.length];
+            const obj = SYNTH_OBJECTS[nextRand() % SYNTH_OBJECTS.length];
+            const verb = SYNTH_VERBS[nextRand() % SYNTH_VERBS.length];
+            units.push(`${time}${actor}${mod}${obj}${verb}${distinctIdx + 1}`);
+            distinctIdx += 1;
+        } else {
+            units.push(LONG_TALK_BACKCHANNELS[backchannelIdx % LONG_TALK_BACKCHANNELS.length]);
+            backchannelIdx += 1;
+        }
+    }
+    return `${units.join('。')}。`;
+};
+
+export const NORMAL_80MIN_SALES_TALK = buildNormalLongSalesTalk(2800);
+
+/**
+ * 崩壊 4: 長尺の全体反復崩壊（2,800 ユニット・ユニーク 14 種類 = ユニーク率 0.005）。
+ * 14 句を巡回させるため連続同一ユニットは 1 だが、G4 が確実に捕捉する。
+ */
+export const COLLAPSE_GLOBAL_REPETITION_LONG = `${Array.from(
+    { length: 2800 },
+    (_, i) => `定型反復フレーズ${i % 14}`,
+).join('。')}。`;
+
+/**
+ * 崩壊 5: 長尺の末尾 200 ユニットだけが反復崩壊する「局所崩壊」。
+ * 前半 2,600 ユニットは正常な長尺商談（固有発話が多く全体ユニーク率 ≧ 0.40 を維持）だが、
+ * 末尾 200 ユニットが `はい。ええ。` の交互反復に崩壊する。
+ * G3（最長連続 ≦ 1）・G5（圧縮率 < 8.0）・全体ユニーク率（≧ 0.40）をすべてすり抜けるため、
+ * スライディング窓による `minWindowUniqueUnitRatio` だけがこれを捕捉できる。
+ */
+export const COLLAPSE_LOCAL_TAIL_LONG = `${buildNormalLongSalesTalk(2600)}${'はい。ええ。'.repeat(100)}`;

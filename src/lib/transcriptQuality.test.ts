@@ -2,23 +2,31 @@ import { describe, expect, it } from 'vitest';
 import {
     DEFAULT_OUTPUT_TOKEN_LIMIT,
     MAX_COMPRESSION_RATIO,
+    MIN_UNIQUE_UNIT_RATIO,
+    MIN_WINDOW_UNIQUE_UNIT_RATIO,
+    UNIQUE_UNIT_WINDOW_SIZE,
     quarantineOutOfRangeAnnotations,
     OUTPUT_TOKEN_LIMIT_RATIO,
     compressionRatio,
     evaluateChunkQuality,
     maxConsecutiveRun,
+    minSlidingWindowUniqueUnitRatio,
     splitIntoUnits,
     type ChunkResult,
     type QualityGateId,
 } from './transcriptQuality';
 import {
     COLLAPSE_ALTERNATING_REPETITION,
+    COLLAPSE_GLOBAL_REPETITION_LONG,
     COLLAPSE_KUTEN_REPETITION,
+    COLLAPSE_LOCAL_TAIL_LONG,
     COLLAPSE_TOUTEN_REPETITION,
+    NORMAL_80MIN_SALES_TALK,
     NORMAL_LONG_TRANSCRIPT,
     NORMAL_OPERATIONS_TALK,
     NORMAL_SALES_TALK_VERBATIM,
     NORMAL_WRITTEN_STYLE,
+    buildNormalLongSalesTalk,
     makeAnnotations,
     makeChunk,
 } from './transcriptQuality.fixtures';
@@ -202,7 +210,7 @@ describe('崩壊ケース: すべて捕捉される', () => {
         expect(report.failedGates).toEqual(['G4']);
         expect(report.metrics.maxConsecutiveUnits).toBe(1);
         expect(report.metrics.compressionRatio ?? 0).toBeLessThan(MAX_COMPRESSION_RATIO);
-        expect(report.metrics.uniqueUnitRatio ?? 1).toBeLessThan(0.5);
+        expect(report.metrics.uniqueUnitRatio ?? 1).toBeLessThan(MIN_UNIQUE_UNIT_RATIO);
     });
 
     it('🔴 打ち切り (音声の 67% までしか注釈が無い・status は completed) は G6 が捕まえる', () => {
@@ -312,29 +320,97 @@ describe('G3 (最長連続ユニット) の境界', () => {
     });
 });
 
-describe('G4 (ユニーク率) の境界', () => {
-    it('0.49 で落ち、0.51 では落ちない', () => {
-        const failing = gateChunk(makeUnitText(47, 53)); // 100 ユニット / ユニーク 49
-        const passing = gateChunk(makeUnitText(49, 51)); // 100 ユニット / ユニーク 51
-        expect(evaluateChunkQuality(failing).metrics.uniqueUnitRatio).toBeCloseTo(0.49, 6);
-        expect(evaluateChunkQuality(passing).metrics.uniqueUnitRatio).toBeCloseTo(0.51, 6);
-        expect(gatesOf(failing)).toContain('G4');
-        expect(gatesOf(passing)).not.toContain('G4');
+describe('G4 (ユニーク率・長尺スライディング窓) の境界', () => {
+    it('全体ユニーク率: 0.14 で落ち、0.16 では落ちない（窓幅 200 未満では全体ユニーク率のみで判定）', () => {
+        const failing = gateChunk(makeUnitText(12, 88)); // 100 ユニット / ユニーク 14
+        const passing = gateChunk(makeUnitText(14, 86)); // 100 ユニット / ユニーク 16
+        const failingReport = evaluateChunkQuality(failing);
+        const passingReport = evaluateChunkQuality(passing);
+        expect(failingReport.metrics.uniqueUnitRatio).toBeCloseTo(0.14, 6);
+        expect(failingReport.metrics.minWindowUniqueUnitRatio).toBeNull();
+        expect(passingReport.metrics.uniqueUnitRatio).toBeCloseTo(0.16, 6);
+        expect(passingReport.metrics.minWindowUniqueUnitRatio).toBeNull();
+        expect(failingReport.failedGates).toContain('G4');
+        expect(passingReport.failedGates).not.toContain('G4');
     });
 
-    it('ちょうど 0.50 は落ちない (境界は「未満で不合格」)', () => {
-        const chunk = gateChunk(makeUnitText(48, 52)); // 100 ユニット / ユニーク 50
-        expect(evaluateChunkQuality(chunk).metrics.uniqueUnitRatio).toBeCloseTo(0.5, 6);
+    it('ちょうど 0.15 は落ちない (境界は「未満で不合格」)', () => {
+        const chunk = gateChunk(makeUnitText(13, 87)); // 100 ユニット / ユニーク 15
+        expect(evaluateChunkQuality(chunk).metrics.uniqueUnitRatio).toBeCloseTo(MIN_UNIQUE_UNIT_RATIO, 6);
         expect(gatesOf(chunk)).not.toContain('G4');
     });
 
     it('40 ユニット未満では判定しない (39 で通り、40 で落ちる)', () => {
-        const thirtyNine = gateChunk(makeUnitText(4, 35)); // 39 ユニット / ユニーク 6
-        const forty = gateChunk(makeUnitText(4, 36)); // 40 ユニット / ユニーク 6
+        const thirtyNine = gateChunk(makeUnitText(3, 36)); // 39 ユニット / ユニーク 5 (0.128 < 0.15)
+        const forty = gateChunk(makeUnitText(3, 37)); // 40 ユニット / ユニーク 5 (0.125 < 0.15)
         expect(evaluateChunkQuality(thirtyNine).metrics.unitCount).toBe(39);
         expect(evaluateChunkQuality(forty).metrics.unitCount).toBe(40);
+        expect(evaluateChunkQuality(forty).metrics.minWindowUniqueUnitRatio).toBeNull();
         expect(gatesOf(thirtyNine)).not.toContain('G4');
         expect(gatesOf(forty)).toContain('G4');
+    });
+
+    it('🔴 80 分級長尺の正常商談 (全体ユニーク率 ≒ 0.45・各窓 ≧ 0.50・相槌あり) は G4 を含む全ゲートを通過する', () => {
+        const audioSec = 4813.76;
+        const chunk = makeChunk(NORMAL_80MIN_SALES_TALK, {
+            audioSec,
+            speechSec: NORMAL_80MIN_SALES_TALK.length / 4.5,
+            annotations: makeAnnotations(audioSec, 0.999, ['spk:0', 'spk:1'], 200),
+        });
+        const report = evaluateChunkQuality(chunk);
+        expect(report.metrics.unitCount).toBe(2800);
+        expect(report.metrics.uniqueUnitRatio ?? 0).toBeGreaterThan(0.40);
+        expect(report.metrics.uniqueUnitRatio ?? 1).toBeLessThan(0.50);
+        expect(report.metrics.minWindowUniqueUnitRatio ?? 0).toBeGreaterThanOrEqual(0.50);
+        expect(report.failedGates).toEqual([]);
+        expect(report.passed).toBe(true);
+        // 旧閾値 0.50 では偽陽性になっていたことの裏付け
+        expect(gatesOf(chunk, { minUniqueUnitRatio: 0.50 })).toContain('G4');
+    });
+
+    it('全体反復崩壊 (ユニーク率 ≒ 0.005) は G4 不合格になり、failedGates に G4 が重複しない', () => {
+        const report = evaluateChunkQuality(gateChunk(COLLAPSE_GLOBAL_REPETITION_LONG));
+        expect(report.metrics.uniqueUnitRatio).toBeCloseTo(0.005, 6);
+        expect(report.metrics.minWindowUniqueUnitRatio ?? 1).toBeLessThan(MIN_WINDOW_UNIQUE_UNIT_RATIO);
+        expect(report.passed).toBe(false);
+        expect(report.failedGates.filter((gate) => gate === 'G4')).toHaveLength(1);
+    });
+
+    it('🔴 局所崩壊: 長尺の末尾 200 ユニットだけ反復崩壊 (全体 ≧ 0.40・窓急落) を G4 のスライディング窓が単独で捕捉する', () => {
+        const audioSec = 4813.76;
+        const chunk = makeChunk(COLLAPSE_LOCAL_TAIL_LONG, {
+            audioSec,
+            speechSec: COLLAPSE_LOCAL_TAIL_LONG.length / 4.5,
+            annotations: makeAnnotations(audioSec, 0.999, ['spk:0', 'spk:1'], 200),
+        });
+        const report = evaluateChunkQuality(chunk);
+        expect(report.metrics.uniqueUnitRatio ?? 0).toBeGreaterThanOrEqual(0.40);
+        expect(report.metrics.minWindowUniqueUnitRatio ?? 1).toBeLessThan(MIN_WINDOW_UNIQUE_UNIT_RATIO);
+        expect(report.metrics.maxConsecutiveUnits).toBeLessThan(20);
+        expect(report.metrics.compressionRatio ?? 99).toBeLessThan(MAX_COMPRESSION_RATIO);
+        expect(report.failedGates).toEqual(['G4']);
+        expect(report.passed).toBe(false);
+    });
+
+    it('スライディング窓の境界: 200 ユニット窓で 29/200 (0.145) は落ち、30/200 (0.15) は落ちない', () => {
+        const prefix = buildNormalLongSalesTalk(400);
+        const failTail = makeUnitText(27, 173); // 200 ユニット / ユニーク 29 = 0.145
+        const passTail = makeUnitText(28, 172); // 200 ユニット / ユニーク 30 = 0.150
+        const failReport = evaluateChunkQuality(gateChunk(`${prefix}${failTail}`));
+        const passReport = evaluateChunkQuality(gateChunk(`${prefix}${passTail}`));
+        expect(failReport.metrics.minWindowUniqueUnitRatio).toBeCloseTo(29 / UNIQUE_UNIT_WINDOW_SIZE, 6);
+        expect(passReport.metrics.minWindowUniqueUnitRatio).toBeCloseTo(30 / UNIQUE_UNIT_WINDOW_SIZE, 6);
+        expect(failReport.failedGates).toContain('G4');
+        expect(passReport.failedGates).not.toContain('G4');
+    });
+
+    it('ユニット数がステップ幅 (50) で割り切れない場合も最終窓を検査し、末尾 200 ユニットの局所崩壊を取り逃さない', () => {
+        // 前半 25 ユニット（固有）+ 末尾 200 ユニット（2 種類の交互反復）= 225 ユニット（25 は 50 で割り切れない）
+        const healthyHead = Array.from({ length: 25 }, (_, i) => `冒頭固有発話${i}`);
+        const collapsedTail = Array.from({ length: 200 }, (_, i) => (i % 2 === 0 ? 'はい' : 'ええ'));
+        const units = [...healthyHead, ...collapsedTail];
+        expect(minSlidingWindowUniqueUnitRatio(units)).toBeCloseTo(2 / 200, 6);
+        expect(gatesOf(gateChunk(`${units.join('。')}。`))).toContain('G4');
     });
 });
 

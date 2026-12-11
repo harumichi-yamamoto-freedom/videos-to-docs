@@ -12,6 +12,7 @@ import {
     type TranscriptReview,
 } from '@/lib/transcriptReviewContract';
 import {
+    buildQualityFailureDiagnostics,
     buildTranscriptMarkdownFromBatch,
     buildTranscriptWithAnchors,
     describeBatchModel,
@@ -23,6 +24,8 @@ import {
     withParagraphAnchors,
     type ParsedBatch,
 } from './finalizeTranscription';
+import { evaluateChunkQuality } from '@/lib/transcriptQuality';
+import { COLLAPSE_LOCAL_TAIL_LONG, makeAnnotations, makeChunk } from '@/lib/transcriptQuality.fixtures';
 import { buildUnavailableReview } from './reviewCandidates';
 
 const { warnMock } = vi.hoisted(() => ({ warnMock: vi.fn() }));
@@ -490,5 +493,74 @@ describe('reviewFitsDocument', () => {
         const huge = reviewOf(Array.from({ length: 300 }, (_, i) => candidate(`p${i}`, { excerpt: 'い'.repeat(300) })));
         expect(jsonBytes(huge)).toBeGreaterThan(REVIEW_MAX_JSON_BYTES);
         expect(reviewFitsDocument(huge, 10_000)).toBe(true);
+    });
+});
+
+describe('buildQualityFailureDiagnostics', () => {
+    it('品質ゲート不合格レポートから数値とゲート ID だけを抽出し、undefined・本文を含めない', () => {
+        const audioSec = 4813.76;
+        const report = evaluateChunkQuality(makeChunk(COLLAPSE_LOCAL_TAIL_LONG, {
+            audioSec,
+            speechSec: COLLAPSE_LOCAL_TAIL_LONG.length / 4.5,
+            annotations: makeAnnotations(audioSec, 0.999, [null], 200),
+        }), { diarizationEnabled: false, timestampsEnabled: true });
+
+        const diagnostics = buildQualityFailureDiagnostics(report, {
+            wordCount: 23000,
+            droppedWords: 3,
+            audioSec,
+        });
+
+        expect(diagnostics).toEqual({
+            failedGates: ['G4'],
+            warnedGates: [],
+            charCount: COLLAPSE_LOCAL_TAIL_LONG.length,
+            unitCount: 2800,
+            uniqueUnitRatio: report.metrics.uniqueUnitRatio,
+            minWindowUniqueUnitRatio: report.metrics.minWindowUniqueUnitRatio,
+            maxConsecutiveUnits: 1,
+            compressionRatio: report.metrics.compressionRatio,
+            outOfRangeAnnotationCount: 0,
+            wordCount: 23000,
+            droppedWords: 3,
+            audioSec,
+        });
+        expect(Object.keys(diagnostics).sort()).toEqual([
+            'audioSec',
+            'charCount',
+            'compressionRatio',
+            'droppedWords',
+            'failedGates',
+            'maxConsecutiveUnits',
+            'minWindowUniqueUnitRatio',
+            'outOfRangeAnnotationCount',
+            'uniqueUnitRatio',
+            'unitCount',
+            'warnedGates',
+            'wordCount',
+        ]);
+        for (const value of Object.values(diagnostics)) {
+            expect(value).not.toBeUndefined();
+        }
+    });
+
+    it('空本文（G2 不合格）では割合系メトリクスを undefined ではなく null でシリアライズする', () => {
+        const report = evaluateChunkQuality(makeChunk('', { audioSec: 60, speechSec: 0, annotations: [] }), {
+            diarizationEnabled: false,
+            timestampsEnabled: true,
+        });
+        const diagnostics = buildQualityFailureDiagnostics(report, {
+            wordCount: 0,
+            droppedWords: 0,
+            audioSec: 60,
+        });
+
+        expect(diagnostics.failedGates).toContain('G2');
+        expect(diagnostics.uniqueUnitRatio).toBeNull();
+        expect(diagnostics.minWindowUniqueUnitRatio).toBeNull();
+        expect(diagnostics.compressionRatio).toBeNull();
+        for (const value of Object.values(diagnostics)) {
+            expect(value).not.toBeUndefined();
+        }
     });
 });
