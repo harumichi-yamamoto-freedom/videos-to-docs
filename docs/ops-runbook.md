@@ -28,7 +28,8 @@ export BUCKET=<NEXT_PUBLIC_FIREBASE_STORAGE_BUCKET の値>   # 例: gs:// を付
 ## 1. リリースゲート (S2-7 / #12)
 
 ### 1.1 現状
-- `.github/workflows/ci.yml` (tsc → lint → vitest) をリポジトリに置いた。ジョブ名は `check`。
+- `.github/workflows/ci.yml` (tsc → lint → vitest → Firestore ルールのテスト) をリポジトリに置いた。ジョブ名は `check`。
+  ルールのテストは Java 21 と firebase-tools を入れてエミュレータの下で回す (`npm run test:rules:ci`)。**1 件も走らない・skip がある・失敗がある、のどれでも落ちる** (監査 M-8: 以前は CI にエミュレータが無く、ルールのテストは 1 件も走らないまま成功していた)。
 - GitHub Actions は組織側の事情で停止していることがある。**Actions が止まっていても Vercel のビルドは走る**ので、まず 1.2 の即効策を入れる。
 - main にブランチ保護・ruleset は無い (2026-09-03 時点で 404 / `[]`)。
 
@@ -245,8 +246,9 @@ curl -s -H "Authorization: Bearer $TOKEN" "https://firebaserules.googleapis.com/
   > "rules-live-$(date -u +%Y%m%d).json"
 # (gcloud が失効している場合は Firebase Console → Firestore → ルール → 履歴 で前版を控える)
 
-# 配備前: ローカルの錠を回す (firestore.rules の構造テスト)
+# 配備前: ローカルの錠を回す (firestore.rules の構造テスト + エミュレータで実ルールを評価)
 npx vitest run src/lib/firestoreRules.team.test.ts
+npm run test:rules:ci        # Java 21 以上と firebase-tools が要る。skip 0・失敗 0 でなければ配備しない
 
 # Firestore Rules だけ
 firebase deploy --only firestore:rules --project "$PROJECT"
@@ -262,6 +264,30 @@ firebase deploy --only firestore:indexes --project "$PROJECT"
 配備後の確認:
 - Rules: 未ログイン (ゲスト) と本人ログインで、`/home` のプロンプト一覧と `/documents` が開けること。未ログインで他人の文書が list できないことを SDK 経路で 1 回確認 (REST `:runQuery` は Rules を評価しないので確認には使えない)。
 - 巻き戻し: Firebase Console → Firestore → ルール → 履歴 から前版を選んで公開、または退避した JSON の `source.files[].content` を `firestore.rules` に戻して再配備。
+
+🔴 **`firestore.rules` はマージしても本番に入らない。** main へのマージで自動配備されるのはアプリ (Vercel) だけで、ルールは上の `firebase deploy --only firestore:rules` を人が打つまで旧版のまま動く。ルールを変えた PR をマージしたら、**アプリの配備が終わってから**ルールを配備する (順序は下の 2.9.1)。
+
+#### 2.9.1 2026-12-12 のルール変更 (監査 H-1 / M-6 / M-7 / M-9) を配備するとき
+
+順序: **① PR をマージ → ② Vercel の Production が新しい版になったのを確かめる → ③ ルールを配備**。
+新しいアプリは旧ルールでも動き、新しいルールは旧アプリ (開いたままのタブ) の通常の書き込みも通すように作ってあるので、①〜③ の間に止まる機能は無い。逆順 (先にルール) でも通常の操作は通るが、下の「旧アプリのまま起きること」が長引く。
+
+変わること:
+
+| 対象 | 変更 | 配備後に確かめること |
+|---|---|---|
+| `users` の作成・更新 (H-1) | `uid` は文書 ID、`email` は ID トークンのメールアドレス (大文字小文字は無視) と一致するものだけ。`createdAt` は作成時にサーバ時刻・以後は変更不可 | 新規アカウント作成とログインができる。既存の利用者がログインできる (最終ログイン日時が更新される) |
+| `users` の一覧 (M-9) | メールアドレスの等値検索 + `limit(1)` だけ。`>=` などの不等号では引けない (以前は 1 件ずつ全利用者を列挙できた) | 「上司を追加」でメールアドレスから相手が見つかる |
+| `clientErrors` (M-6) | `source: 'audio_conversion'` を受け付ける。キーと長さを制限 | 音声変換を失敗させたとき (壊れたファイルなど) `clientErrors` に `source: audio_conversion` の文書ができる |
+| `prompts` (M-7) | 未ログインは未ログイン共有のプロンプトを `isDefault: true` にできない (作成・更新とも)。管理者は従来どおり | 未ログインで `/home` のプロンプト一覧が出る・自作プロンプトを作れる。管理画面で既定プロンプトを保存できる |
+
+旧アプリのまま (ルール配備後、利用者がページを再読み込みするまで) 起きること:
+- 未ログインの利用者が「テンプレートから追加」をすると失敗する (旧アプリは `isDefault: true` で作ろうとする)。再読み込みで直る。
+- 既定プロンプトが 1 件も無い環境で未ログインの初回訪問が自動生成に失敗する (本番には既定プロンプトが在るので該当しない)。
+
+配備後に 1 回やること (監査 H-1 の残り):
+- **既存の `users` 文書の点検。** ルールは今後の偽装を止めるが、配備前に書かれた文書は直さない。Firebase Auth の利用者一覧と突き合わせ、「文書の `email` が Auth のメールアドレスと違う」「文書の `uid` が文書 ID と違う」ものを探す (件数が少なければ Firebase Console の Authentication と Firestore を見比べる)。食い違う文書は、本人が次にログインすると自動で直る (アプリがログイン時に Auth の値へ寄せる)。ログインしてこない文書は管理者が直すか消す。
+- **既存の上司-部下の関係 (`relationships`) の点検。** 偽のメールアドレスで横取りされた申請が承認済みになっていないか、`status: approved` の文書の `supervisorId` が意図した相手かを確かめる。
 
 ### 2.10 Vercel の環境変数 (8 種)
 アプリが読む環境変数は次の 8 つ (`src/lib/firebase.ts`・`src/app/api/generate`・`src/server/*`)。`NEXT_PUBLIC_` の 6 つは**クライアントバンドルに埋め込まれ閲覧者から見える**。残り 2 つは**サーバ専用**で、Route Handler (`/api/generate`) の `process.env` だけが読む。雛形は `.env.example`。
@@ -534,7 +560,9 @@ rm ~/.config/gcloud/keys/$PROJECT-api-generate.json
   無ければ unpkg に落ちる (`src/lib/ffmpeg.ts` の `loadCoreAssets`)。版は `FFMPEG_CORE_VERSION` と `devDependencies` で揃え、食い違うと複製スクリプトが止まる。
 - 同一 worker で `exec` を約 65 回呼ぶと wasm が死ぬ (upstream ffmpegwasm/ffmpeg.wasm#820)。1 本 = 2 exec にし、`FFMPEG_EXEC_BUDGET` で worker を作り直す。
   「複数ファイルを入れると 2 本目が『区間 N の変換に失敗しました』」はこれだった。再発の検査は `e2e/ffmpeg-wasm/README.md`。
-- 変換の失敗はブラウザ内で完結しサーバのログには出ない。`clientErrors` に `source: 'audio_conversion'` で `fileName / sizeBytes / execCount / workerDead` が残るので、報告が来たらまずそこを見る。
+- 変換の失敗はブラウザ内で完結しサーバのログには出ない。`clientErrors` に `source: 'audio_conversion'` で `extension / sizeBytes / bitrate / sampleRate / attempt / execCount / workerDead / generation` が残るので、報告が来たらまずそこを見る。
+  🔴 2026-12-12 まで、この記録は**本番で 1 件も残っていなかった** (ルールの許可リストに `audio_conversion` が無く全て拒否されていた。監査 M-6)。ルールを配備した日より前の失敗は `clientErrors` に無い。
+  顧客名や案件名が入り得るファイル名は記録しない (拡張子だけ)。どのファイルかは、利用者の報告と時刻・サイズで突き合わせる。
 
 ## 付録: firestore.rules の錠 (2026-09-22)
 
@@ -542,3 +570,36 @@ rm ~/.config/gcloud/keys/$PROJECT-api-generate.json
   `users` の一覧は「管理者は全件、一般ユーザーは email の等値検索 + limit(1) だけ」。以前は `allow list` が 2 本あり
   OR で緩い方が実効になっていて、ログイン済みなら誰でも全ユーザーを列挙できた。ルールを触ったら必ず回す。
 - 旧ルールで落ちることの確認: `RULES_FILE=<旧ファイル> npx vitest run rules-tests`。
+
+### 2026-12-12 の追加 (監査 H-1 / M-6 / M-7 / M-8 / M-9)
+
+- CI (`.github/workflows/ci.yml`) が `npm run test:rules:ci` を回す。エミュレータの下で全件走らせ、vitest の JSON レポートを
+  `scripts/check-rules-test-results.mjs` が読んで「1 件以上走った・skip 0・失敗 0」でなければ落とす。
+  ローカルの `npm test` は従来どおり (エミュレータが居なければ rules-tests は skip)。
+- `rules-tests/` の構成:
+  - `firestore.users.test.ts` … 作成・更新の身元の欄 (uid / email / createdAt)、一覧の検索の形
+  - `firestore.clientErrors.test.ts` … 送信元の全 source が通る・未知のキーと巨大な値は拒否
+  - `firestore.prompts.test.ts` … 未ログインは既定プロンプトを作れない・昇格できない
+  - `client-integration.test.ts` … **クライアントの関数そのもの** (`createOrUpdateUserProfile`・`getUserByEmail`・
+    `reportHandledError`・`initializeDefaultPrompts`・`syncGuestDefaultPrompts` など) を実ルールに当てる。
+    「テストが手で組んだ形は通るが、アプリが実際に送る形は拒否される」(M-6 の原因) を防ぐ。
+  クライアントが Firestore へ書く形を変えたら、ここに 1 本足す。
+- 🔴 一覧 (`list`) のルールで「その欄を持っているか」だけを見ても、不等号のクエリは防げない (エミュレータ実測 2026-12-12)。
+  `resource.data.keys().hasAll(['email'])` は `where('email', '>=', 'a')` でも真になり、`orderBy` + `startAfter` + `limit(1)` で
+  1 件ずつ全件を辿れた。**値に触る条件** (`resource.data.email is string`) を足すと、等値と `in` 以外は拒否される。
+  検索用の一覧ルールを書くときは、不等号・`!=`・`not-in`・`orderBy` だけ、の各形が落ちることをテストで確かめる。
+
+## 付録: 未ログインの経路の費用の上限 (監査 H-4 / M-10・2026-12-12)
+
+- `/api/generate` のモデルは許可リストだけ (現行の選択肢 + 読み替え表の旧 ID)。**選択肢からモデルを外すときは、必ず
+  `src/constants/geminiModels.ts` の `RETIRED_GEMINI_MODELS` に後継を書く。** 書かないと、その ID を保存している
+  既存のプロンプトが 400 (「モデルを選び直してください」) になる。
+- 未ログインは、既定モデルより高いモデルを既定へ・思考 `high` を `medium` へ下げる。件数は IP ごと + 未ログイン全体
+  (1 時間 200 件・1 日 1,000 件が既定)。詳細と上限の変え方は `docs/api-generate.md` の 6.1 / 7.1。
+  - 警告ログ `未ログイン全体の上限を超過` が出たら、まず Vercel のログで未ログインの件数の推移を見る。正規の利用で届くなら
+    `adminSettings/config` の `rateLimit.guestTotalPerHour` / `guestTotalPerDay` を Firebase Console で上げる。
+    踏み台にされているなら `0` にすると未ログインの生成だけを止められる (ログイン利用者は影響を受けない)。
+- `/api/transcribe/status` (状態確認) は連打に 2 つの歯止めがある (`src/server/statusThrottle.ts`):
+  直近 5 秒以内に Gemini を確認済みの実行中ジョブは保存済みの観測を返す / 主体 (uid・未ログインは送信元 IP) ごとに 1 分 1,200 回まで。
+  正規のクライアントは 15 秒間隔なので、どちらにも当たらない。流量の上限はサーバのインスタンスごとのメモリ上の計数
+  (インスタンスをまたいで合算しない)。429 が利用者の報告に出たら、まずその利用者が大量のタブを開いていないかを聞く。

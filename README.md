@@ -294,7 +294,7 @@ npx tsx scripts/create-admin.ts ylSoKJnLhQPgxcjdodQSOyqO5ym1
 ### 初回起動時
 
 1. **ゲストとして開始**: ログイン不要で即座に利用可能
-   - ゲスト共有のデフォルトプロンプトが自動生成される
+   - ゲスト共有のプロンプトがテンプレートから自動生成される (既定として自動選択されるのは、管理者が管理画面で保存した既定プロンプト)
 2. **アカウント作成（オプション）**: データを個別管理したい場合
    - 右上の「ログイン / アカウント作成」をクリック
    - メールアドレスまたはGoogleアカウントで登録
@@ -514,13 +514,16 @@ npm run start
 `main` は Vercel の git 統合で **push した瞬間に本番** になります (ステージング無し)。壊れたコードが本番に出ないよう、次の 2 段でゲートします。詳細は `docs/ops-runbook.md` §1。
 
 1. **Vercel の Build Command を `NODE_ENV=test npm test && npm run build` にする** (Settings → Build & Development Settings)。テストが赤ならビルドが止まり、本番は前のデプロイのまま残ります。GitHub Actions が停止していても効く即効策です。
-2. **CI workflow + ブランチ保護**: `.github/workflows/ci.yml` が push / PR (main 宛) で `npm ci` → `npx tsc --noEmit` → `npm run lint` → `npm run test` を Node 20 で走らせます (job 名 `check`)。Actions が動く状態になったら、main を **PR 必須 + status check `check` 必須** にします (手順とコマンドは runbook §1.3)。
+2. **CI workflow + ブランチ保護**: `.github/workflows/ci.yml` が push / PR (main 宛) で `npm ci` → `npx tsc --noEmit` → `npm run lint` → `npm run test` → `npm run test:rules:ci` を Node 20 で走らせます (job 名 `check`)。最後の 1 つは Firestore エミュレータの下で `firestore.rules` を実際に評価するテストで、1 件も走らない・skip がある・失敗がある、のどれでも落ちます。Actions が動く状態になったら、main を **PR 必須 + status check `check` 必須** にします (手順とコマンドは runbook §1.3)。
 
 ローカルで CI と同じ検査を回す:
 
 ```bash
 npm ci && npx tsc --noEmit && npm run lint && npm run test
+npm run test:rules:ci    # Java 21 以上と firebase-tools が要る (brew install openjdk / npm i -g firebase-tools)
 ```
+
+🔴 **`firestore.rules` はマージしても本番に入りません。** main へのマージで自動配備されるのはアプリ (Vercel) だけです。ルールを変えたら、アプリの配備が終わってから `firebase deploy --only firestore:rules --project <プロジェクト>` を打ちます (退避・確認・巻き戻しは runbook §2.9)。
 
 バックアップ (Firestore PITR / 日次バックアップ / Storage soft delete) と誤削除からの復旧、Rules・indexes の配備コマンド、Vercel 環境変数の一覧、資格情報の扱い、Gemini キーのサーバ移行とローテーションは `docs/ops-runbook.md` にまとめています。
 
@@ -533,13 +536,15 @@ npm ci && npx tsc --noEmit && npm run lint && npm run test
   - 自社サーバ (`/api/generate`) が Storage から読んで Gemini API に送ります。16MiB を超える場合は Gemini の Files API を経由し、生成後に削除します (失敗しても 48 時間で自動削除)
   - Gemini API は文書生成後、音声データを保持しません
 - **Gemini API キーはサーバ専用**: `GEMINI_API_KEY` は Vercel のサーバ側環境変数にだけあり、ブラウザに配られる JS には含まれません。サーバは呼び出しごとに認証・所有権・時間あたり上限を確認します (`docs/api-generate.md`)
+- **費用の上限**: サーバが受け付けるモデルは選択肢にあるものだけです。未ログインの利用は、既定モデルより高いモデルを既定モデルへ・思考レベル「高」を「標準」へ下げ、件数にも送信元ごと + 未ログイン全体の上限があります (`docs/api-generate.md` 6.1 / 7.1)
 
 ### アクセス制御
 - **Firestore Security Rules**: データベースレベルでアクセス制御
   - ゲスト共有データ: 全員が読み書き可能
   - ユーザー専有データ: 本人のみ読み書き可能
   - 所有者情報（`ownerType`, `ownerId`）: 更新で変更不可
-  - ゲスト共有のデフォルトプロンプト: 編集・削除不可
+  - ゲスト共有のデフォルトプロンプト: 編集・削除不可。「デフォルト」にできるのは管理者だけ (未ログインの利用者が作るテンプレートの写しはデフォルトにならない)
+  - 利用者プロファイル (`users`): メールアドレスは本人の認証情報と一致するものだけ保存できる。メールアドレスでの検索は完全一致の 1 件だけ
 - **プロンプト利用権限**: 文書生成前に利用権限を自動チェック
 - **管理者機能**: `superuser` フィールドによる管理者識別
   - 監査ログ閲覧（管理者のみ）
@@ -576,6 +581,8 @@ npm ci && npx tsc --noEmit && npm run lint && npm run test
 | `ネットワークエラー: インターネット接続を確認してください` | WiFi切断、ネットワーク障害 | WiFi接続を確認して再開ボタンをクリック |
 | `サーバの設定が完了していません` (HTTP 503 `not_configured`) | サーバに `GEMINI_API_KEY` / `FIREBASE_SERVICE_ACCOUNT_JSON` が無い | ローカルは `.env.local`、本番は Vercel の環境変数を確認し再デプロイ (`docs/ops-runbook.md` §5) |
 | `時間あたりの上限に達しました` (HTTP 429 `rate_limited`) | 1 時間あたりの生成件数が上限超 | 表示された秒数の後に再試行。上限は管理画面の設定 |
+| `ログインせずに使える回数が、全体の上限に達しました` (HTTP 429 `rate_limited`) | 未ログインの利用全体の件数が上限超 | ログインすると続けて使える。上限の変え方は `docs/api-generate.md` 7.1 |
+| `このプロンプトに設定されているモデルは利用できません` (HTTP 400) | プロンプトに、選択肢に無いモデル ID が保存されている | プロンプトの編集画面でモデルを選び直す |
 | `ファイルが見つかりません` (HTTP 404) / 権限エラー (HTTP 403) | Storage への上げ直しが必要、または別ユーザーのファイル | ファイルを選び直して再開。ログイン状態を確認 |
 | `音声変換に失敗しました` | 動画ファイルの形式が非対応 | 別の形式の動画ファイルを試す |
 | `プロンプトが一つも選択されていません` | プロンプト未選択 | 最低1つのプロンプトを選択 |
