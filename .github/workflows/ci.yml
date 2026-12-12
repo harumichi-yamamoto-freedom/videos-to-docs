@@ -64,13 +64,13 @@ jobs:
 
       # ---- Firestore ルールのテスト (エミュレータ) ----
       - name: Setup Java 21 (Firestore エミュレータ用)
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: "21"
 
       - name: Cache Firestore エミュレータ本体
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.cache/firebase/emulators
           key: firebase-emulators-${{ runner.os }}-${{ env.FIREBASE_TOOLS_VERSION }}
