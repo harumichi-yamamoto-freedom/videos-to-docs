@@ -301,7 +301,7 @@ firebase deploy --only firestore:indexes --project "$PROJECT"
 | `NEXT_PUBLIC_FIREBASE_MESSAGING_SENDER_ID` | Firebase 設定 | 公開 |
 | `NEXT_PUBLIC_FIREBASE_APP_ID` | Firebase 設定 | 公開 |
 | `GEMINI_API_KEY` | Gemini API key。`/api/generate` と `/api/transcribe/*`（`gemini-transcribe-1`）の両方で共用 | **秘密 (サーバ専用)**。無いと 503 `not_configured` |
-| `FIREBASE_SERVICE_ACCOUNT_JSON` | サービスアカウント JSON (1 行 JSON か base64)。ID トークン検証・Storage 読取・`rateLimits` / `transcriptionJobs` 更新に使う | **秘密 (サーバ専用)**。無いと ADC にフォールバック = Vercel では 503 |
+| `FIREBASE_SERVICE_ACCOUNT_JSON` | サービスアカウント JSON (1 行 JSON か base64)。Storage 読取・`rateLimits` / `transcriptionJobs` 更新に使う (サーバは firebase-admin を使わず、この鍵で Firestore / Storage の REST を呼ぶ。ID トークンの検証は Google の公開鍵だけで行う) | **秘密 (サーバ専用)**。無いと ADC にフォールバック = Vercel では 503 |
 
 - 設定場所: Vercel → Project → Settings → Environment Variables (Production / Preview 両方)。サーバ専用の 2 つは「Sensitive」にチェックを入れる (保存後に値を UI で読めなくなる)。
 - 旧 Azure 環境変数 (`AZURE_SPEECH_ENDPOINT` / `AZURE_SPEECH_KEY`) は `gemini-transcribe-1` 移行により不要。本番反映・動作確認後に Vercel から削除してよい。
@@ -584,6 +584,11 @@ rm ~/.config/gcloud/keys/$PROJECT-api-generate.json
     `reportHandledError`・`initializeDefaultPrompts`・`syncGuestDefaultPrompts` など) を実ルールに当てる。
     「テストが手で組んだ形は通るが、アプリが実際に送る形は拒否される」(M-6 の原因) を防ぐ。
   クライアントが Firestore へ書く形を変えたら、ここに 1 本足す。
+  - `server-firestore-rest.test.ts` … **サーバ側** の Firestore REST 層 (`src/server/google/firestoreRest.ts`) と、
+    それを使う実物の関数 (`claimJobForFinalize`・`commitTerminalOutcome`・`consumeRateLimit` など) をエミュレータに当てる
+    (ルールのテストではないが、エミュレータが要るので同じ枠で走らせる。サーバは `Bearer owner` で繋ぐのでルールは通らない)。
+    前提条件での二重作成の拒否 (409)、`updateMask` + サーバ時刻 + 項目の削除、トランザクション、
+    **確定権の排他 (同時に呼んでも成功は 1 回)** を確かめる。サーバが Firestore へ書く形や排他の作りを変えたら、ここに足す。
 - 🔴 一覧 (`list`) のルールで「その欄を持っているか」だけを見ても、不等号のクエリは防げない (エミュレータ実測 2026-12-12)。
   `resource.data.keys().hasAll(['email'])` は `where('email', '>=', 'a')` でも真になり、`orderBy` + `startAfter` + `limit(1)` で
   1 件ずつ全件を辿れた。**値に触る条件** (`resource.data.email is string`) を足すと、等値と `in` 以外は拒否される。

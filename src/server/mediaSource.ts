@@ -2,11 +2,13 @@
  * storagePath の形式検査・所有権判定・Storage からの取得。
  * 形式は `audio/{ownerId}/{name}` (storage.rules の match と同じ 2 段) で、それ以外は 400。
  */
+import { Readable } from 'node:stream';
 import { GENERATE_MAX_MEDIA_BYTES, GENERATE_SYNC_MAX_MEDIA_BYTES } from '@/lib/generateApiContract';
 import { createLogger } from '@/lib/logger';
 import { GUEST_OWNER_ID, type RequestSubject } from './auth';
 import { GenerateApiError } from './errors';
-import { getAdminBucket } from './firebaseAdmin';
+import { getStorageBucketName } from './google/config';
+import { downloadObject, getObjectMetadata, openObjectStream } from './google/gcsRest';
 
 const logger = createLogger('server/mediaSource');
 
@@ -83,11 +85,6 @@ export const syncGenerateTooLargeMessage: TooLargeMessage = (sizeBytes, maxBytes
     + '全文文字起こしはこのままご利用いただけます。'
     + '文書生成も必要な場合は、ビットレートを下げるか録音を分割してから、もう一度お試しください。';
 
-const toSizeBytes = (value: unknown): number => {
-    const n = typeof value === 'string' ? Number(value) : typeof value === 'number' ? value : NaN;
-    return Number.isFinite(n) && n >= 0 ? n : 0;
-};
-
 /**
  * 存在とサイズだけ確認する (本文は取らない)。無ければ 404、上限超なら 413。
  * 🔴 `maxBytes` と文言を渡せる。**上限は経路ごとに違う**:
@@ -102,15 +99,12 @@ export async function statMedia(
     maxBytes: number = GENERATE_MAX_MEDIA_BYTES,
     tooLargeMessage: TooLargeMessage = defaultTooLargeMessage,
 ): Promise<MediaObjectInfo> {
-    const file = getAdminBucket().file(storagePath);
-    const [exists] = await file.exists();
-    if (!exists) {
+    const metadata = await getObjectMetadata(getStorageBucketName(), storagePath);
+    if (!metadata) {
         logger.warn('Storage にファイルが無い', { storagePath });
         throw new GenerateApiError('media_not_found', NOT_FOUND_MESSAGE);
     }
-    const [metadata] = await file.getMetadata();
-    const sizeBytes = toSizeBytes(metadata?.size);
-    const contentType = typeof metadata?.contentType === 'string' ? metadata.contentType : undefined;
+    const { sizeBytes, contentType } = metadata;
     if (sizeBytes > maxBytes) {
         logger.warn('Storage 上のファイルが上限超', { storagePath, sizeBytes, limit: maxBytes });
         throw new GenerateApiError('media_too_large', tooLargeMessage(sizeBytes, maxBytes));
@@ -124,7 +118,24 @@ export async function statMedia(
  *    全量をメモリに載せず定数メモリ（チャンク単位）で流し切るために使う。
  */
 export function openMediaReadStream(storagePath: string): NodeJS.ReadableStream {
-    return getAdminBucket().file(storagePath).createReadStream();
+    // bucket 名が未設定なら、ストリームを返す前に 503 にする (従来の getAdminBucket() と同じ順序)
+    const bucket = getStorageBucketName();
+    // Cloud Storage への要求は、読み始めたときに初めて投げる (従来の createReadStream() と同じ)。
+    // 読み手が途中でやめたら (例外・早期 return)、finally で応答の本文を捨てて接続を手放す。
+    return Readable.from((async function* readMedia(): AsyncGenerator<Buffer> {
+        const { body } = await openObjectStream(bucket, storagePath);
+        const reader = body.getReader();
+        try {
+            for (;;) {
+                const { done, value } = await reader.read();
+                if (done) return;
+                // コピーせずに Buffer として渡す (読み手は Buffer ならそのまま使う)
+                yield Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+            }
+        } finally {
+            await reader.cancel().catch(() => undefined);
+        }
+    })());
 }
 
 /**
@@ -137,8 +148,7 @@ export async function downloadMedia(
     maxBytes: number = GENERATE_SYNC_MAX_MEDIA_BYTES,
     tooLargeMessage: TooLargeMessage = syncGenerateTooLargeMessage,
 ): Promise<FetchedMedia> {
-    const file = getAdminBucket().file(info.storagePath);
-    const [bytes] = await file.download();
+    const bytes = await downloadObject(getStorageBucketName(), info.storagePath);
     if (bytes.length > maxBytes) {
         logger.warn('ダウンロード後のサイズが上限超', {
             storagePath: info.storagePath, sizeBytes: bytes.length, limit: maxBytes,

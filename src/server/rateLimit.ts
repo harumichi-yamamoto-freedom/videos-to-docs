@@ -1,7 +1,7 @@
 /**
  * 時間あたり上限のサーバ強制。
  *   - 上限値: Firestore `adminSettings/config` の `rateLimit.documentsPerHour` (読取失敗・不正値は既定 50 + warn)
- *   - 計数: `rateLimits/{subject}` に「固定 1 時間窓の開始時刻と件数」を admin SDK のトランザクションで更新
+ *   - 計数: `rateLimits/{subject}` に「固定 1 時間窓の開始時刻と件数」を Firestore (REST) のトランザクションで更新
  *   - subject: uid、未ログインは `guest:<sha256(送信元 IP) 先頭 16 桁>`
  *
  * 🔴 未ログイン全体の上限 (監査 H-4・2026-12-12)
@@ -16,12 +16,11 @@
  *     (IP ごとの枠で拒否された要求が全体の枠を食い潰すと、1 つの送信元が全ゲストを止められる)。
  */
 import { createHash } from 'node:crypto';
-import { FieldValue } from 'firebase-admin/firestore';
 import { GUEST_RATE_LIMIT_SUBJECT_PREFIX } from '@/lib/generateApiContract';
 import { createLogger } from '@/lib/logger';
 import type { RequestSubject } from './auth';
 import { GenerateApiError } from './errors';
-import { getAdminFirestore } from './firebaseAdmin';
+import { FieldValue, getFirestoreRest, type DocumentData } from './google/firestoreRest';
 
 const logger = createLogger('server/rateLimit');
 
@@ -110,7 +109,7 @@ function resolveGuestTotalLimit(raw: unknown, fallback: number, field: string): 
 /** 上限の設定を 1 回の読み取りでまとめて取る (読取失敗・不正値は既定値 + warn) */
 export async function readRateLimitSettings(): Promise<RateLimitSettings> {
     try {
-        const snapshot = await getAdminFirestore().doc(ADMIN_SETTINGS_DOC_PATH).get();
+        const snapshot = await getFirestoreRest().doc(ADMIN_SETTINGS_DOC_PATH).get();
         const data = snapshot.exists ? snapshot.data() : undefined;
         const rateLimit = data?.rateLimit as {
             documentsPerHour?: unknown; guestTotalPerHour?: unknown; guestTotalPerDay?: unknown;
@@ -151,7 +150,7 @@ export async function readDocumentsPerHour(): Promise<number> {
     return (await readRateLimitSettings()).documentsPerHour;
 }
 
-const parseDoc = (raw: FirebaseFirestore.DocumentData | undefined): RateLimitDoc | null => {
+const parseDoc = (raw: DocumentData | undefined): RateLimitDoc | null => {
     if (!raw) return null;
     const windowStartMs = typeof raw.windowStartMs === 'number' ? raw.windowStartMs : NaN;
     const count = typeof raw.count === 'number' ? raw.count : NaN;
@@ -194,7 +193,7 @@ export async function consumeRateLimit(
 ): Promise<RateLimitDecision> {
     const nowMs = options.nowMs ?? Date.now();
     const limit = options.limit ?? await readDocumentsPerHour();
-    const db = getAdminFirestore();
+    const db = getFirestoreRest();
     const ref = db.collection(RATE_LIMITS_COLLECTION).doc(subject);
 
     const decision = await db.runTransaction(async tx => {
@@ -243,7 +242,7 @@ export async function consumeGuestRateLimit(
     const hourLimit = options.guestTotalPerHour ?? (settings as RateLimitSettings).guestTotalPerHour;
     const dayLimit = options.guestTotalPerDay ?? (settings as RateLimitSettings).guestTotalPerDay;
 
-    const db = getAdminFirestore();
+    const db = getFirestoreRest();
     const ownRef = db.collection(RATE_LIMITS_COLLECTION).doc(subject);
     const totalRef = db.collection(RATE_LIMITS_COLLECTION).doc(GUEST_TOTAL_RATE_LIMIT_SUBJECT);
 

@@ -9,11 +9,9 @@ const doubles = vi.hoisted(() => ({
 }));
 
 vi.mock('@/lib/logger', () => ({ createLogger: () => doubles.logger }));
-vi.mock('firebase-admin/firestore', () => ({
+vi.mock('./google/firestoreRest', () => ({
     FieldValue: { serverTimestamp: () => 'SERVER_TS' },
-}));
-vi.mock('./firebaseAdmin', () => ({
-    getAdminFirestore: () => ({
+    getFirestoreRest: () => ({
         doc: (path: string) => ({
             get: async () => {
                 if (doubles.configThrows) throw new Error('firestore unavailable');

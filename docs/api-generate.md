@@ -19,10 +19,10 @@
 2. ブラウザ: `POST /api/generate` に JSON (下記 3.1) を送る。ログイン中なら `Authorization: Bearer <Firebase ID token>` を付ける。未ログインなら付けない。
 3. サーバ (`src/app/api/generate/route.ts`):
    0. 本文を検査する。`prompt.model` は許可リスト (下記 3.1) に無ければ **400**。
-   1. ヘッダにトークンがあれば firebase-admin で検証して uid を得る。無ければ GUEST として扱う。トークンがあって無効なら **401**。未ログインには費用の上限を掛ける (下記 6.1)。
+   1. ヘッダにトークンがあれば `jose` で検証して uid を得る (Google の公開鍵で署名を確かめ、`iss` / `aud` / `exp` / `sub` / `iat` / `auth_time` を見る。`src/server/google/idToken.ts`)。無ければ GUEST として扱う。トークンがあって無効なら **401**。未ログインには費用の上限を掛ける (下記 6.1)。
    2. `storagePath` が `audio/{ownerId}/{name}` 形式で、ownerId が「自分の uid」(ログイン) または `GUEST` (未ログイン) と一致するか確認。不一致は **403**。
    3. Firestore `adminSettings/config` の `rateLimit.documentsPerHour` を読み、`rateLimits/{subject}` の固定窓カウンタをトランザクションで更新。超過は **429**。未ログインは、未ログイン全体の枠 (`rateLimits/guest-total`) も同じトランザクションで数える (下記 7)。
-   4. firebase-admin の Storage からファイルを読む。無ければ **404**、100MB 超なら **413**。
+   4. Cloud Storage の JSON API (REST) でファイルを読む。無ければ **404**、100MB 超なら **413**。
    5. サイズが inline 予算 (16MiB = `src/lib/inlineMediaBudget.ts` の `INLINE_REQUEST_BUDGET_BYTES`) 以内なら `inlineData` で、超えれば Files API (upload → ACTIVE 待ち → 生成 → 削除) で Gemini を呼ぶ。
    6. 成功したら本文と使用モデル・トークン使用量を返し、観測ログを 1 行出す (下記 8)。
 4. ブラウザ: 返ってきた `text` を Firestore `transcriptions` に保存する (ここは従来どおりクライアント側)。
@@ -129,7 +129,7 @@
 - 主体 (subject):
   - ログイン: `uid`
   - 未ログイン: `guest:<送信元アドレスの SHA-256 先頭 16 桁>` (`GUEST_RATE_LIMIT_SUBJECT_PREFIX`)
-- 記録: Firestore `rateLimits/{subject}` に「1 時間の固定窓の開始時刻と件数」。firebase-admin のトランザクションで更新する。`firestore.rules` の `rateLimits` は `allow read, write: if false` = クライアントからは読めない・書けない。
+- 記録: Firestore `rateLimits/{subject}` に「1 時間の固定窓の開始時刻と件数」。Firestore REST のトランザクションで更新する (`src/server/google/firestoreRest.ts`。競合時は最大 5 回やり直す)。`firestore.rules` の `rateLimits` は `allow read, write: if false` = クライアントからは読めない・書けない。
 - 超過時: 429 + `retryAfterSec` (窓の終わりまでの秒数)。
 
 ### 7.1 未ログイン全体の上限 (監査 H-4・2026-12-12)
@@ -166,10 +166,11 @@
 | 変数 | 必須 | 説明 |
 |---|---|---|
 | `GEMINI_API_KEY` | 必須 | Gemini API キー。無ければ全リクエストが 503 `not_configured` |
-| `FIREBASE_SERVICE_ACCOUNT_JSON` | 本番では必須 | サービスアカウント JSON を **そのまま 1 行** か **base64**。無ければ Application Default Credentials にフォールバック (ローカル開発・エミュレータ用) |
-| `NEXT_PUBLIC_FIREBASE_PROJECT_ID` | 必須 | admin SDK の projectId (ブラウザと共用) |
+| `FIREBASE_SERVICE_ACCOUNT_JSON` | 本番では必須 | サービスアカウント JSON を **そのまま 1 行** か **base64**。この鍵で署名した JWT を Google のアクセストークンに交換し、Firestore / Storage の REST を呼ぶ (`src/server/google/accessToken.ts`)。無ければ下の個別の変数 → Application Default Credentials のファイル (`GOOGLE_APPLICATION_CREDENTIALS` か gcloud の既定の場所。ローカル開発用) の順にフォールバック |
+| `FIREBASE_CLIENT_EMAIL` + `FIREBASE_PRIVATE_KEY` | 任意 | 上の JSON の代わりに、`client_email` と `private_key` を 2 つの変数に分けて置く形 (`private_key` の改行は `\n` の文字のままでよい)。`FIREBASE_SERVICE_ACCOUNT_JSON` が在ればそちらを優先 |
+| `NEXT_PUBLIC_FIREBASE_PROJECT_ID` | 必須 | サーバが使う Firebase の projectId (ブラウザと共用)。ID トークンの `aud` / `iss` の照合にも使う |
 | `NEXT_PUBLIC_FIREBASE_STORAGE_BUCKET` | 必須 | サーバが読む Storage バケット (ブラウザと共用) |
-| `FIRESTORE_EMULATOR_HOST` / `FIREBASE_AUTH_EMULATOR_HOST` / `FIREBASE_STORAGE_EMULATOR_HOST` | ローカルのみ | 設定されていれば admin SDK は自動でエミュレータを向く。**Vercel には設定しない** |
+| `FIRESTORE_EMULATOR_HOST` / `FIREBASE_AUTH_EMULATOR_HOST` / `FIREBASE_STORAGE_EMULATOR_HOST` | ローカルのみ | 設定されていればサーバはエミュレータを向く (Firestore / Storage は `Bearer owner`、Auth はエミュレータの署名なしトークンを受ける)。**Vercel には設定しない**。本番のデプロイ (`VERCEL_ENV=production`) では、`FIREBASE_AUTH_EMULATOR_HOST` が在っても署名なしトークンは必ず拒否する |
 
 一覧と例は `.env.example`。Vercel への設定手順・キーのローテーションは `docs/ops-runbook.md` §5。
 

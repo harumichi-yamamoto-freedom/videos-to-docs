@@ -1,6 +1,10 @@
 /**
  * POST /api/generate を Request → Response の関数として呼ぶ統合寄りのテスト。
- * モックは SDK の縁 (firebase-admin/*, @google/genai) だけに置き、src/server/** は実物を通す。
+ * モックは外界との縁だけに置き、src/server/** は実物を通す:
+ *   - Firestore / Cloud Storage … `fetch` を、メモリ上の代役 (fakeGoogleApis.testutil.ts) に差し替える。
+ *     REST 層 (`src/server/google/firestoreRest.ts`・`gcsRest.ts`) は実物のまま通る
+ *   - ID トークンの署名検証 … `verifyFirebaseIdToken` だけを差し替える (実物の検証は src/server/auth.test.ts)
+ *   - Gemini … `@google/genai`
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DEFAULT_GEMINI_MODEL } from '@/constants/geminiModels';
@@ -11,54 +15,15 @@ import { INLINE_REQUEST_BUDGET_BYTES } from '@/lib/inlineMediaBudget';
 
 const doubles = vi.hoisted(() => ({
     verifyIdToken: vi.fn(),
-    files: new Map<string, { bytes: Buffer; size?: string; contentType?: string }>(),
-    configData: undefined as Record<string, unknown> | undefined,
-    rateDocs: new Map<string, Record<string, unknown>>(),
     generateContent: vi.fn(),
     filesUpload: vi.fn(),
     filesGet: vi.fn(),
     filesDelete: vi.fn(),
-    initializeApp: vi.fn(),
 }));
 
-vi.mock('firebase-admin/app', () => ({
-    getApps: () => [],
-    initializeApp: doubles.initializeApp,
-    cert: vi.fn(() => 'CERT'),
-    applicationDefault: vi.fn(() => 'ADC'),
-}));
-vi.mock('firebase-admin/auth', () => ({
-    getAuth: () => ({ verifyIdToken: doubles.verifyIdToken }),
-}));
-vi.mock('firebase-admin/firestore', () => ({
-    FieldValue: { serverTimestamp: () => 'SERVER_TS' },
-    getFirestore: () => ({
-        doc: () => ({
-            get: async () => ({ exists: doubles.configData !== undefined, data: () => doubles.configData }),
-        }),
-        collection: (name: string) => ({ doc: (id: string) => ({ id: `${name}/${id}` }) }),
-        runTransaction: async (fn: (tx: unknown) => Promise<unknown>) => fn({
-            get: async (ref: { id: string }) => {
-                const d = doubles.rateDocs.get(ref.id);
-                return { exists: d !== undefined, data: () => d };
-            },
-            set: (ref: { id: string }, data: Record<string, unknown>) => { doubles.rateDocs.set(ref.id, data); },
-        }),
-    }),
-}));
-vi.mock('firebase-admin/storage', () => ({
-    getStorage: () => ({
-        bucket: () => ({
-            file: (path: string) => ({
-                exists: async () => [doubles.files.has(path)],
-                getMetadata: async () => {
-                    const f = doubles.files.get(path)!;
-                    return [{ size: f.size ?? String(f.bytes.length), contentType: f.contentType }];
-                },
-                download: async () => [doubles.files.get(path)!.bytes],
-            }),
-        }),
-    }),
+vi.mock('@/server/google/idToken', async (importActual) => ({
+    ...(await importActual<typeof import('@/server/google/idToken')>()),
+    verifyFirebaseIdToken: doubles.verifyIdToken,
 }));
 vi.mock('@google/genai', () => ({
     ThinkingLevel: { LOW: 'SDK_LOW', MEDIUM: 'SDK_MEDIUM', HIGH: 'SDK_HIGH' },
@@ -70,7 +35,20 @@ vi.mock('@google/genai', () => ({
 
 import { GET, POST, validateRequestBody } from './route';
 import { GUEST_MAX_PROMPT_CONTENT_CHARS } from '@/server/guestGeneratePolicy';
-import { resetAdminAppForTests } from '@/server/firebaseAdmin';
+import { resetGoogleConfigCacheForTests } from '@/server/google/config';
+import {
+    createFakeGoogleApis, FAKE_FIRESTORE_HOST, FAKE_STORAGE_HOST,
+} from '@/server/google/fakeGoogleApis.testutil';
+
+/** Firestore / Cloud Storage の代役。`rateLimits/*` と `adminSettings/config` は `fake.docs`、音声は `fake.files` */
+const fake = createFakeGoogleApis();
+const CONFIG_PATH = 'adminSettings/config';
+/** 上限カウンタの文書だけ (設定の文書は除く) */
+const rateDocKeys = (): string[] => [...fake.docs.keys()].filter(key => key.startsWith('rateLimits/'));
+const setConfig = (data: Record<string, unknown> | undefined): void => {
+    if (data === undefined) fake.docs.delete(CONFIG_PATH);
+    else fake.docs.set(CONFIG_PATH, data);
+};
 
 const BYTES_OVER_BUDGET = Math.floor((INLINE_REQUEST_BUDGET_BYTES * 3) / 4) + 4;
 
@@ -93,18 +71,22 @@ let consoleLog: ReturnType<typeof vi.spyOn>;
 
 beforeEach(() => {
     vi.clearAllMocks();
-    resetAdminAppForTests();
-    doubles.files.clear();
-    doubles.rateDocs.clear();
-    doubles.configData = { rateLimit: { documentsPerHour: 3 } };
-    doubles.initializeApp.mockImplementation((_o: unknown, name: string) => ({ name }));
+    resetGoogleConfigCacheForTests();
+    fake.reset();
+    vi.stubGlobal('fetch', fake.fetch);
+    setConfig({ rateLimit: { documentsPerHour: 3 } });
     doubles.generateContent.mockResolvedValue({ text: '# 生成文書', usageMetadata: { totalTokenCount: 42 } });
-    doubles.files.set('audio/GUEST/rec.mp3', { bytes: Buffer.from('guest-audio'), contentType: 'audio/mpeg' });
-    doubles.files.set('audio/uid-1/mine.mp3', { bytes: Buffer.from('my-audio'), contentType: 'audio/mpeg' });
+    fake.files.set('audio/GUEST/rec.mp3', { bytes: Buffer.from('guest-audio'), contentType: 'audio/mpeg' });
+    fake.files.set('audio/uid-1/mine.mp3', { bytes: Buffer.from('my-audio'), contentType: 'audio/mpeg' });
     process.env.GEMINI_API_KEY = 'server-key';
     process.env.NEXT_PUBLIC_FIREBASE_PROJECT_ID = 'proj';
     process.env.NEXT_PUBLIC_FIREBASE_STORAGE_BUCKET = 'proj.appspot.com';
+    // 代役へ向ける (エミュレータと同じ経路 = アクセストークンは要らない)
+    process.env.FIRESTORE_EMULATOR_HOST = FAKE_FIRESTORE_HOST;
+    process.env.FIREBASE_STORAGE_EMULATOR_HOST = FAKE_STORAGE_HOST;
     delete process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
+    delete process.env.FIREBASE_CLIENT_EMAIL;
+    delete process.env.FIREBASE_PRIVATE_KEY;
     consoleLog = vi.spyOn(console, 'log').mockImplementation(() => {});
     vi.spyOn(console, 'info').mockImplementation(() => {});
     vi.spyOn(console, 'warn').mockImplementation(() => {});
@@ -112,6 +94,7 @@ beforeEach(() => {
 });
 afterEach(() => {
     process.env = { ...env };
+    vi.unstubAllGlobals();
     vi.restoreAllMocks();
 });
 
@@ -138,10 +121,10 @@ describe('POST 200', () => {
         expect(typeof json.elapsedMs).toBe('number');
         expect(doubles.verifyIdToken).not.toHaveBeenCalled();
         // 上限カウントが GUEST subject (IP ごと) に 1 件 + 未ログイン全体の枠に 1 件
-        const keys = [...doubles.rateDocs.keys()].filter(k => k !== 'rateLimits/guest-total');
+        const keys = rateDocKeys().filter(k => k !== 'rateLimits/guest-total');
         expect(keys).toHaveLength(1);
         expect(keys[0]).toMatch(/^rateLimits\/guest:[0-9a-f]{16}$/);
-        expect(doubles.rateDocs.get('rateLimits/guest-total')).toMatchObject({ hour: { count: 1 }, day: { count: 1 } });
+        expect(fake.docs.get('rateLimits/guest-total')).toMatchObject({ hour: { count: 1 }, day: { count: 1 } });
         // 計器: JSON 1 行
         const line = consoleLog.mock.calls.map(c => String(c[0])).find(s => s.includes('generate.success'));
         expect(line).toBeDefined();
@@ -152,10 +135,10 @@ describe('POST 200', () => {
         doubles.verifyIdToken.mockResolvedValue({ uid: 'uid-1' });
         const res = await post({ ...baseBody(), storagePath: 'audio/uid-1/mine.mp3' }, { authorization: 'Bearer good' });
         expect(res.status).toBe(200);
-        expect(doubles.verifyIdToken).toHaveBeenCalledWith('good');
-        expect(doubles.rateDocs.has('rateLimits/uid-1')).toBe(true);
+        expect(doubles.verifyIdToken).toHaveBeenCalledWith('good', 'proj');
+        expect(fake.docs.has('rateLimits/uid-1')).toBe(true);
         // ログイン利用者は未ログイン全体の枠を使わない
-        expect(doubles.rateDocs.has('rateLimits/guest-total')).toBe(false);
+        expect(fake.docs.has('rateLimits/guest-total')).toBe(false);
         expect(doubles.generateContent.mock.calls[0][0].contents[0].parts[1].inlineData.data)
             .toBe(Buffer.from('my-audio').toString('base64'));
     });
@@ -167,7 +150,7 @@ describe('POST 200', () => {
     });
 
     it('予算超は files_api 経路 (upload → generate → delete)', async () => {
-        doubles.files.set('audio/GUEST/big.mp3', { bytes: Buffer.alloc(BYTES_OVER_BUDGET, 1) });
+        fake.files.set('audio/GUEST/big.mp3', { bytes: Buffer.alloc(BYTES_OVER_BUDGET, 1) });
         doubles.filesUpload.mockResolvedValue({ name: 'files/x', state: 'ACTIVE', uri: 'https://files/x', mimeType: 'audio/mpeg' });
         doubles.filesDelete.mockResolvedValue(undefined);
         const res = await post({ ...baseBody(), storagePath: 'audio/GUEST/big.mp3' });
@@ -178,7 +161,7 @@ describe('POST 200', () => {
     });
 
     it('files_api で生成失敗 → 502 でも削除は呼ぶ (best-effort)', async () => {
-        doubles.files.set('audio/GUEST/big.mp3', { bytes: Buffer.alloc(BYTES_OVER_BUDGET, 1) });
+        fake.files.set('audio/GUEST/big.mp3', { bytes: Buffer.alloc(BYTES_OVER_BUDGET, 1) });
         doubles.filesUpload.mockResolvedValue({ name: 'files/x', state: 'ACTIVE', uri: 'https://files/x' });
         doubles.filesDelete.mockRejectedValue(new Error('nope'));
         doubles.generateContent.mockRejectedValue(new Error('500 internal'));
@@ -234,20 +217,20 @@ describe('POST エラー分岐', () => {
         doubles.verifyIdToken.mockResolvedValue({ uid: 'uid-2' });
         const res = await post({ ...baseBody(), storagePath: 'audio/uid-1/mine.mp3' }, { authorization: 'Bearer good' });
         expect(res.status).toBe(403);
-        expect(doubles.rateDocs.size).toBe(0);
+        expect(rateDocKeys()).toEqual([]);
     });
 
     it('404: Storage に無い (上限カウントは消費しない)', async () => {
         const res = await post({ ...baseBody(), storagePath: 'audio/GUEST/missing.mp3' });
         expect(res.status).toBe(404);
         expect((await res.json()).error).toBe('media_not_found');
-        expect(doubles.rateDocs.size).toBe(0);
+        expect(rateDocKeys()).toEqual([]);
     });
 
     // 🔴 この経路 (同期) だけメディアを丸ごとメモリに載せるので、上限は Storage の 500MB ではなく 200MB。
     //    500MB を持ち込むと Buffer + Blob でピークが 1GB 超になり OOM する。
     it('413: 同期の文書生成の上限 (200MB) 超。上限カウントは消費しない', async () => {
-        doubles.files.set('audio/GUEST/huge.mp3', {
+        fake.files.set('audio/GUEST/huge.mp3', {
             bytes: Buffer.from('x'), size: String(GENERATE_SYNC_MAX_MEDIA_BYTES + 1),
         });
         const res = await post({ ...baseBody(), storagePath: 'audio/GUEST/huge.mp3' });
@@ -259,12 +242,12 @@ describe('POST エラー分岐', () => {
         expect(json.message).toContain('全文文字起こしはこのままご利用いただけます');
         expect(json.message).toContain('200MB');
         expect(json.message).not.toContain('アップロード');
-        expect(doubles.rateDocs.size).toBe(0);
+        expect(rateDocKeys()).toEqual([]);
         expect(doubles.generateContent).not.toHaveBeenCalled();
     });
 
     it('413: Storage の上限 (500MB) 内でも同期の文書生成は拒否する', async () => {
-        doubles.files.set('audio/GUEST/400mb.mp3', {
+        fake.files.set('audio/GUEST/400mb.mp3', {
             bytes: Buffer.from('x'), size: String(GENERATE_MAX_MEDIA_BYTES - 1),
         });
         const res = await post({ ...baseBody(), storagePath: 'audio/GUEST/400mb.mp3' });
@@ -273,7 +256,7 @@ describe('POST エラー分岐', () => {
     });
 
     it('200: 同期の上限ちょうどは通る (境界は「超えたら拒否」)', async () => {
-        doubles.files.set('audio/GUEST/edge.mp3', {
+        fake.files.set('audio/GUEST/edge.mp3', {
             bytes: Buffer.from('edge-audio'), size: String(GENERATE_SYNC_MAX_MEDIA_BYTES),
         });
         const res = await post({ ...baseBody(), storagePath: 'audio/GUEST/edge.mp3' });
@@ -299,8 +282,8 @@ describe('POST エラー分岐', () => {
     });
 
     it('429 の既定値: 設定が読めなければ 50 件目まで通す', async () => {
-        doubles.configData = undefined;
-        doubles.rateDocs.set('rateLimits/guest:' + 'f'.repeat(16), {}); // 無関係な doc
+        setConfig(undefined);
+        fake.docs.set('rateLimits/guest:' + 'f'.repeat(16), {}); // 無関係な doc
         for (let i = 0; i < 50; i += 1) {
             expect((await post(baseBody())).status).toBe(200);
         }
@@ -312,7 +295,7 @@ describe('POST エラー分岐', () => {
         const res = await post(baseBody());
         expect(res.status).toBe(503);
         expect((await res.json()).error).toBe('not_configured');
-        expect(doubles.rateDocs.size).toBe(0);
+        expect(rateDocKeys()).toEqual([]);
         expect(doubles.generateContent).not.toHaveBeenCalled();
     });
 
@@ -351,7 +334,7 @@ describe('POST エラー分岐', () => {
         doubles.verifyIdToken.mockImplementation(() => { throw new TypeError('boom'); });
         // verifyIdToken の例外は auth 層で 401 に写る。想定外を作るには Storage 層を壊す
         doubles.verifyIdToken.mockResolvedValue({ uid: 'uid-1' });
-        doubles.files.set('audio/uid-1/mine.mp3', { bytes: null as unknown as Buffer });
+        fake.files.set('audio/uid-1/mine.mp3', { bytes: null }); // 本文の取得が 403 で失敗する
         const res = await post({ ...baseBody(), storagePath: 'audio/uid-1/mine.mp3' }, { authorization: 'Bearer good' });
         expect(res.status).toBe(502);
         expect((await res.json()).error).toBe('upstream_error');
@@ -367,7 +350,7 @@ describe('モデルの許可リスト (監査 H-4)', () => {
 
     beforeEach(() => {
         doubles.verifyIdToken.mockResolvedValue({ uid: 'uid-1' });
-        doubles.configData = { rateLimit: { documentsPerHour: 50 } };
+        setConfig({ rateLimit: { documentsPerHour: 50 } });
     });
 
     it.each([
@@ -391,7 +374,7 @@ describe('モデルの許可リスト (監査 H-4)', () => {
         }
         expect(doubles.generateContent).not.toHaveBeenCalled();
         // 拒否した要求は上限カウントを消費しない
-        expect(doubles.rateDocs.size).toBe(0);
+        expect(rateDocKeys()).toEqual([]);
     });
 
     it('未指定 (キー無し・null・空文字) は既定モデル', async () => {
@@ -434,7 +417,7 @@ describe('未ログインの上限 (監査 H-4: 未認証の経路から高額�
 
     beforeEach(() => {
         // 同じ送信元から続けて投げるので、件数の上限はこの describe の関心事から外す
-        doubles.configData = { rateLimit: { documentsPerHour: 50 } };
+        setConfig({ rateLimit: { documentsPerHour: 50 } });
     });
 
     it('既定モデルより高いモデルは既定モデルへ下げる (拒否はしない)', async () => {
@@ -493,7 +476,7 @@ describe('未ログインの上限 (監査 H-4: 未認証の経路から高額�
         expect(json.error).toBe('invalid_request');
         expect(json.message).toContain('ログイン');
         expect(doubles.generateContent).not.toHaveBeenCalled();
-        expect(doubles.rateDocs.size).toBe(0);
+        expect(rateDocKeys()).toEqual([]);
         // 境界: ちょうどは通る
         expect((await post(guestBody({ content: 'あ'.repeat(GUEST_MAX_PROMPT_CONTENT_CHARS) }))).status).toBe(200);
     });
@@ -512,7 +495,7 @@ describe('未ログインの上限 (監査 H-4: 未認証の経路から高額�
     });
 
     it('429: IP を替えても未ログイン全体の上限で止まる。ログイン利用者は通る', async () => {
-        doubles.configData = { rateLimit: { documentsPerHour: 50, guestTotalPerHour: 2, guestTotalPerDay: 100 } };
+        setConfig({ rateLimit: { documentsPerHour: 50, guestTotalPerHour: 2, guestTotalPerDay: 100 } });
         expect((await post(baseBody(), { 'x-forwarded-for': '203.0.113.1' })).status).toBe(200);
         expect((await post(baseBody(), { 'x-forwarded-for': '203.0.113.2' })).status).toBe(200);
         const res = await post(baseBody(), { 'x-forwarded-for': '203.0.113.3' });

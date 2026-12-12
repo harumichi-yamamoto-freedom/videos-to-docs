@@ -1,11 +1,14 @@
 /**
- * 呼び出し主体の解決。`Authorization: Bearer <Firebase ID token>` があれば firebase-admin で検証して uid、
+ * 呼び出し主体の解決。`Authorization: Bearer <Firebase ID token>` があれば検証して uid、
  * ヘッダが無ければ GUEST (未ログイン利用は製品仕様)。ヘッダがあって無効なら 401。
+ *
+ * 検証は `jose` で行う (`google/idToken.ts`。以前は firebase-admin の `verifyIdToken`)。
  */
 import { GENERATE_AUTH_HEADER } from '@/lib/generateApiContract';
 import { createLogger } from '@/lib/logger';
 import { GenerateApiError } from './errors';
-import { getAdminAuth } from './firebaseAdmin';
+import { getGoogleProjectId } from './google/config';
+import { IdTokenVerificationError, verifyFirebaseIdToken } from './google/idToken';
 
 const logger = createLogger('server/auth');
 
@@ -36,12 +39,17 @@ export async function resolveRequestSubject(headers: Headers): Promise<RequestSu
         throw new GenerateApiError('unauthorized', UNAUTHORIZED_MESSAGE);
     }
     try {
-        const decoded = await getAdminAuth().verifyIdToken(token);
+        // プロジェクト ID・資格情報の設定が壊れていれば、ここで 503 not_configured (従来と同じ)
+        const decoded = await verifyFirebaseIdToken(token, getGoogleProjectId());
         return { kind: 'user', uid: decoded.uid };
     } catch (error) {
         if (error instanceof GenerateApiError) throw error;
         logger.warn('ID トークンの検証に失敗', {
             error: error instanceof Error ? error.message : String(error),
+            ...(error instanceof IdTokenVerificationError && {
+                code: error.code,
+                ...(error.joseCode !== undefined && { joseCode: error.joseCode }),
+            }),
         });
         throw new GenerateApiError('unauthorized', UNAUTHORIZED_MESSAGE, { cause: error });
     }

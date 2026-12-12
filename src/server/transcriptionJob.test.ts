@@ -22,11 +22,9 @@ const doubles = vi.hoisted(() => ({
 }));
 
 vi.mock('@/lib/logger', () => ({ createLogger: () => ({ info: vi.fn(), warn: doubles.warn, error: vi.fn() }) }));
-vi.mock('firebase-admin/firestore', () => ({
+vi.mock('./google/firestoreRest', () => ({
     FieldValue: { serverTimestamp: () => 'SERVER_TS', delete: () => 'SERVER_DELETE' },
-}));
-vi.mock('./firebaseAdmin', () => ({
-    getAdminFirestore: () => ({
+    getFirestoreRest: () => ({
         collection: (name: string) => ({
             doc: (id: string) => ({
                 id: `${name}/${id}`,

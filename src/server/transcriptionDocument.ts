@@ -1,5 +1,5 @@
 /**
- * 非同期バッチ用の**サーバ側（Admin SDK）文書書き込み**。
+ * 非同期バッチ用の**サーバ側（サービスアカウントの権限・Firestore REST）文書書き込み**。
  *
  * 🔴 なぜサーバが書くか: バッチはブラウザのタブと無関係に Azure 側で走る。完了を webhook / poll の
  *    どちらで受けても、**タブが閉じていても文書へ書けるように**サーバが所有する（設計 §7.3）。
@@ -7,8 +7,7 @@
  *    既存の読み取りは未知フィールドを無視するので後方互換。
  * 🔴 失敗しても文書は消さない（設計 §4.4・L2-D1 の是正）。理由を本文に残す。
  */
-import { FieldValue } from 'firebase-admin/firestore';
-import { getAdminFirestore } from './firebaseAdmin';
+import { FieldValue, getFirestoreRest } from './google/firestoreRest';
 import { createLogger } from '@/lib/logger';
 import type { TranscribeProgressStage } from '@/lib/transcribeBatchContract';
 
@@ -33,7 +32,7 @@ const PROCESSING_PLACEHOLDER = '（文字起こしを実行しています。完
 
 /** 文書を 'processing' で先に作り、一覧へ即出す。返り値は docId。 */
 export async function createProcessingDocument(input: CreateProcessingDocInput): Promise<string> {
-    const ref = getAdminFirestore().collection(TRANSCRIPTIONS_COLLECTION).doc();
+    const ref = getFirestoreRest().collection(TRANSCRIPTIONS_COLLECTION).doc();
     await ref.set({
         title: input.title || input.fileName,
         fileName: input.fileName,
@@ -59,7 +58,7 @@ export async function createProcessingDocument(input: CreateProcessingDocInput):
  *    `{ jobId }` だけの文書が再作成され「削除済み文書は触らない」不変条件を破るため（他の書込みと同じ規律）。
  */
 export async function attachJobToDocument(docId: string, jobId: string, expectedOwnerId: string): Promise<void> {
-    const db = getAdminFirestore();
+    const db = getFirestoreRest();
     const ref = db.collection(TRANSCRIPTIONS_COLLECTION).doc(docId);
     await db.runTransaction(async (tx) => {
         const snap = await tx.get(ref);
@@ -81,7 +80,7 @@ export async function writeProcessingProgress(
     expectedOwnerId: string,
     progress: ProcessingProgressInput,
 ): Promise<void> {
-    const db = getAdminFirestore();
+    const db = getFirestoreRest();
     const ref = db.collection(TRANSCRIPTIONS_COLLECTION).doc(docId);
     await db.runTransaction(async (tx) => {
         const snap = await tx.get(ref);
@@ -122,7 +121,7 @@ export async function completeTranscriptionDocument(
     generatedByModel: string,
     expectedOwnerId: string,
 ): Promise<void> {
-    const db = getAdminFirestore();
+    const db = getFirestoreRest();
     const ref = db.collection(TRANSCRIPTIONS_COLLECTION).doc(docId);
     const completed = await db.runTransaction(async (tx) => {
         const snap = await tx.get(ref);
@@ -156,7 +155,7 @@ export async function completeTranscriptionDocument(
  * 🔴 「何も無い」より「なぜ失敗したかが読める」方が利用者にとって良い（L2-D1・設計 §4.4）。
  */
 export async function failTranscriptionDocument(docId: string, reason: string, expectedOwnerId: string): Promise<void> {
-    const db = getAdminFirestore();
+    const db = getFirestoreRest();
     const ref = db.collection(TRANSCRIPTIONS_COLLECTION).doc(docId);
     const failed = await db.runTransaction(async (tx) => {
         const snap = await tx.get(ref);
