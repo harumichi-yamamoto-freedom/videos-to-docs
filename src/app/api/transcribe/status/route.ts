@@ -6,6 +6,9 @@
  *   → Gemini の Interaction と Files API ファイルを削除）。
  * 🔴 `status: "completed"` でも反復崩壊・空出力・時刻欠落が起き得る（2026-09 教訓）。
  *    品質ゲートを通らない結果は決して completed にしない。
+ *
+ * 連打への最小限の防御（監査 M-10）: 主体ごとの流量の上限（429 + Retry-After）と、直近に Gemini を
+ * 確認したばかりの実行中ジョブは保存済みの観測を返す仕組み。どちらも server/statusThrottle.ts。
  */
 import { createLogger } from '@/lib/logger';
 import {
@@ -32,6 +35,12 @@ import { GenerateApiError } from '@/server/errors';
 import { getGeminiApiKey } from '@/server/geminiServer';
 import { isOwnedBySubject } from '@/server/mediaSource';
 import { getAdminFirestore } from '@/server/firebaseAdmin';
+import { clientIpFromHeaders } from '@/server/rateLimit';
+import {
+    consumeStatusThrottle,
+    isFreshInProgressObservation,
+    statusThrottleKey,
+} from '@/server/statusThrottle';
 import { TRANSCRIPTIONS_COLLECTION, writeProcessingProgress } from '@/server/transcriptionDocument';
 import {
     cleanupGeminiResources,
@@ -78,10 +87,10 @@ const MISSING_TIMESTAMPS_REASON = '文字起こし結果に時刻情報が含ま
 const RUNAWAY_TIMESTAMPS_REASON = '文字起こし結果の時刻情報に異常が見つかりました。時間をおいてもう一度お試しください。';
 const LEGACY_AZURE_JOB_REASON = '旧方式の文字起こしジョブのため状態を確認できません。お手数ですが、もう一度お試しください。';
 
-const jsonResponse = (body: unknown, status: number): Response =>
+const jsonResponse = (body: unknown, status: number, extraHeaders: Record<string, string> = {}): Response =>
     new Response(JSON.stringify(body), {
         status,
-        headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
+        headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', ...extraHeaders },
     });
 
 const isPositiveFinite = (value: unknown): value is number =>
@@ -122,9 +131,12 @@ const errorResponse = (error: GenerateApiError, job?: TranscriptionJob): Respons
     jsonResponse({
         error: error.code,
         message: error.message,
+        // 429: クライアントはこの秒数（無ければ Retry-After ヘッダ）を待ってから確認を再開する
+        ...(error.retryAfterSec !== undefined && { retryAfterSec: error.retryAfterSec }),
         ...(job && { docId: job.docId, stage: 'checking', ...progressMetadata(job) }),
         serverNowMs: Date.now(),
-    } satisfies TranscribeBatchErrorBody & Partial<TranscribeStatusResponse>, error.status);
+    } satisfies TranscribeBatchErrorBody & Partial<TranscribeStatusResponse>, error.status,
+    error.retryAfterSec !== undefined ? { 'retry-after': String(error.retryAfterSec) } : {});
 
 const statusCheckError = (error: unknown): GenerateApiError => error instanceof GenerateApiError
     ? error
@@ -443,6 +455,14 @@ export async function POST(request: Request): Promise<Response> {
         }));
         const subject = await resolveRequestSubject(request.headers);
 
+        // 極端な連打を Firestore に触る前に打ち切る（監査 M-10。上限は正規の確認が届かない値）
+        const throttle = consumeStatusThrottle(statusThrottleKey(subject, clientIpFromHeaders(request.headers)));
+        if (!throttle.allowed) {
+            throw new GenerateApiError('rate_limited',
+                '状態確認の回数が多すぎます。しばらく待ってから再度お試しください。',
+                { retryAfterSec: throttle.retryAfterSec });
+        }
+
         let job: TranscriptionJob | null;
         if (body.docId !== undefined) {
             const snap = await getAdminFirestore().collection(TRANSCRIPTIONS_COLLECTION).doc(body.docId).get();
@@ -466,6 +486,12 @@ export async function POST(request: Request): Promise<Response> {
         const expiredFinalize = job.status === 'finalizing'
             && Date.now() - job.updatedAtMs > FINALIZE_LEASE_MS;
         if (job.status !== 'running' && !expiredFinalize) {
+            return statusResponse(job);
+        }
+
+        // 直近に Gemini を確認したばかり（in_progress）なら、その観測を返す（監査 M-10）。
+        // 確定権の取得（トランザクション）も Gemini への GET も走らせない。観測の時刻は進めない。
+        if (isFreshInProgressObservation(job, Date.now())) {
             return statusResponse(job);
         }
 

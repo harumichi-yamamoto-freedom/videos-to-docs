@@ -13,7 +13,8 @@
     "test": "vitest run",
     "e2e:ffmpeg:build": "esbuild e2e/ffmpeg-wasm/harness.ts --bundle --format=esm --platform=browser --alias:@/lib/clientErrorReporter=./e2e/ffmpeg-wasm/stubs/clientErrorReporter.ts --alias:@=./src --external:@ffmpeg/ffmpeg --external:@ffmpeg/util --outfile=e2e/ffmpeg-wasm/harness.js",
     "e2e:app": "cd e2e/app && npx playwright test",
-    "test:rules": "firebase emulators:exec --only firestore --project demo-vtd \"vitest run rules-tests\""
+    "test:rules": "firebase emulators:exec --only firestore --project demo-vtd \"vitest run rules-tests\"",
+    "test:rules:ci": "firebase emulators:exec --only firestore --project demo-vtd \"vitest run rules-tests --reporter=default --reporter=json --outputFile.json=coverage/rules-test-results.json\" && node scripts/check-rules-test-results.mjs coverage/rules-test-results.json"
   },
   "dependencies": {
     "@ffmpeg/ffmpeg": "^0.12.15",

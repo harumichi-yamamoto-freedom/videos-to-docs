@@ -20,7 +20,7 @@ vi.mock('./logger', () => ({
 }));
 
 import { FfmpegWorkerDeadError, type VideoConverter } from '@/lib/ffmpeg';
-import { convertVideoToAudioSegments, resumeVideoConversion } from './videoConversionService';
+import { convertVideoToAudioSegments, resumeVideoConversion, safeFileExtension } from './videoConversionService';
 
 const NO_DEBUG: DebugErrorMode = { ffmpegError: false, geminiError: false, errorAtFileIndex: -1, errorAtSegmentIndex: -1 };
 const AUDIO = new Blob(['audio'], { type: 'audio/mpeg' });
@@ -161,8 +161,29 @@ describe('convertVideoToAudioSegments（1 exec 方式）', () => {
         expect(mocks.reportHandledError).toHaveBeenCalledOnce();
         expect(mocks.reportHandledError).toHaveBeenCalledWith(expect.objectContaining({
             source: 'audio_conversion',
-            context: expect.objectContaining({ fileName: 'booth.mp4', sizeBytes: 1_300_000_000, workerDead: true, attempt: 1 }),
+            context: expect.objectContaining({ extension: 'mp4', sizeBytes: 1_300_000_000, workerDead: true, attempt: 1 }),
         }));
+    });
+
+    // 🔴 監査 M-6: clientErrors は管理者が横断して読む記録。顧客のファイル名を載せない。
+    //    キーは firestore.rules の clientErrors (validContext) の許可リストと 1 対 1。
+    //    足したり名前を変えたりすると、ルールが記録を丸ごと拒否する (送信側は気づけない)。
+    it('失敗記録の context は許可されたキーだけで、ファイル名をどこにも含めない', async () => {
+        const converter = createConverter();
+        const { setStatuses } = createStatusStore();
+        converter.probeInput.mockRejectedValue(new Error('動画の長さを取得できませんでした'));
+        const file = createFile('山田様_初回商談_2026-12-01.MP4');
+
+        await convertVideoToAudioSegments(file, 0, asConverter(converter), '96k', 44100, NO_DEBUG, setStatuses);
+
+        expect(mocks.reportHandledError).toHaveBeenCalledOnce();
+        const draft = mocks.reportHandledError.mock.calls[0][0] as { message: string; context: Record<string, unknown> };
+        expect(Object.keys(draft.context).sort()).toEqual([
+            'attempt', 'bitrate', 'execCount', 'extension', 'generation', 'sampleRate', 'sizeBytes', 'workerDead',
+        ]);
+        expect(draft.context).toMatchObject({ extension: 'mp4', bitrate: '96k', sampleRate: 44100 });
+        expect(JSON.stringify(draft)).not.toContain('山田様');
+        expect(JSON.stringify(draft)).not.toContain('初回商談');
     });
 
     it('通常の失敗はやり直さず、文言をそのまま出して痕跡を残す', async () => {
@@ -232,5 +253,27 @@ describe('resumeVideoConversion', () => {
         expect(converter.convertInputToMp3).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({ bitrate: '64k' }));
         expect(store.statuses[0].segments).toHaveLength(1);
         expect(store.statuses[0].completedSegmentIndices).toEqual([0]);
+    });
+});
+
+describe('safeFileExtension', () => {
+    it.each([
+        ['booth.mp4', 'mp4'],
+        ['Meeting.Final.MOV', 'mov'],
+        ['録音 2026-12-01.m4a', 'm4a'],
+        ['archive.tar.gz', 'gz'],
+    ])('%s → %s', (name, expected) => {
+        expect(safeFileExtension(name)).toBe(expected);
+    });
+
+    it.each([
+        ['拡張子なし', 'noextension'],
+        ['末尾がドット', 'trailing.'],
+        ['ドット以降が顧客の文字列', '商談.山田様'],
+        ['ドット以降に空白', 'memo.final version'],
+        ['長すぎる', 'file.abcdefghijk'],
+        ['空', ''],
+    ])('拡張子らしくないものは空にする: %s', (_label, name) => {
+        expect(safeFileExtension(name)).toBe('');
     });
 });

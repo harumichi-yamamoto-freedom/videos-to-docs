@@ -39,9 +39,16 @@ export interface GenerateRequestPrompt {
     name: string;
     /** プロンプト本文 */
     content: string;
-    /** 保存表現 ('default' センチネル可)。サーバ側で resolveGeminiModel する */
+    /**
+     * 保存表現 ('default' センチネル可)。サーバ側で resolveGeminiModel する。
+     * 🔴 サーバは「現行の選択肢 + 読み替え表の旧 ID」以外を 400 で拒否する (constants/geminiModels.ts
+     *    isAllowedGeminiModel・監査 H-4)。未ログインの要求は、既定モデルより高いモデルを既定モデルへ下げる。
+     */
     model: string;
-    /** 保存表現 ('default' 可)。サーバ側で resolveThinkingLevelForModel する */
+    /**
+     * 保存表現 ('default' 可)。サーバ側で resolveThinkingLevelForModel する。
+     * 未ログインの要求は 'high' を 'medium' へ下げる (server/guestGeneratePolicy.ts)。
+     */
     thinkingLevel: GeminiThinkingLevel;
 }
 

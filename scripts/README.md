@@ -12,6 +12,8 @@
 | `migrate-text-to-transcription.mjs` | `text` → `transcription` の二段階移行 | `./serviceAccountKey.json` 固定 | 既定 (plan JSONL)。`--apply` に `--confirm` 等が必須 |
 | `ops-gemini37-rollout.mjs` | Gemini 3.7 ロールアウト (model リセット + お知らせ) | ADC / `GOOGLE_APPLICATION_CREDENTIALS` | 既定。`--apply --project-id <id>` |
 
+`check-rules-test-results.mjs` だけは運用スクリプトではなく CI の検査です (Firestore には触れません)。`npm run test:rules:ci` が書き出す vitest の JSON レポートを読み、Firestore ルールのテストが「1 件以上走った・skip 0・失敗 0」でなければ exit 1 にします。
+
 新しく書くスクリプトは `ops-gemini37-rollout.mjs` の形 (既定 dry-run・`--apply` + `--project-id` 一致検査・書き込み前の backup JSONL) に揃えてください。破壊的なものは `migrate-text-to-transcription.mjs` と同じく `--confirm` を要求してください。
 
 ## 使用方法

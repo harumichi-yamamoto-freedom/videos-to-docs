@@ -88,6 +88,12 @@ export function canonicalizeGeminiModel(model?: string | null): string {
  * - gemini-3-pro-preview: 2026-03-09 終了（404）、後継 gemini-3.1-pro-preview
  * - gemini-2.5-pro: 2026-12-01 終了、gemini-3.8-flash へ自動ルーティング
  * - gemini-2.5-flash: 2026-12-01 終了、gemini-3.5-flash-lite へ自動ルーティング
+ *
+ * 🔴 このアプリが選択肢に出したことのある ID は、外すときに必ずここへ残す（監査 H-4・2026-12-12）。
+ *    `/api/generate` は「現行の選択肢 + この表のキー」以外のモデル ID を 400 で拒否するので、
+ *    ここから漏れた ID が既存プロンプトに保存されていると、そのプロンプトは変換できなくなる。
+ *    下の 3 つは最初期（2.5 世代へ更新する前）に選択肢だった ID。公式の自動ルーティング先は未確認で、
+ *    同じ系統の後継（Pro → 2.5 Pro と同じ読み替え先・Flash / Flash Lite → 軽量モデル）へ当アプリ側で読み替える。
  */
 const RETIRED_GEMINI_MODELS = new Map<string, string>([
     ['gemini-4-argon', 'gemini-4-carbon'],
@@ -96,6 +102,9 @@ const RETIRED_GEMINI_MODELS = new Map<string, string>([
     ['gemini-3-pro-preview', 'gemini-3.1-pro-preview'],
     ['gemini-2.5-pro', 'gemini-3.8-flash'],
     ['gemini-2.5-flash', 'gemini-3.5-flash-lite'],
+    ['gemini-2.0-flash-lite', 'gemini-3.5-flash-lite'],
+    ['gemini-1.5-pro', 'gemini-3.8-flash'],
+    ['gemini-1.5-flash', 'gemini-3.5-flash-lite'],
 ]);
 
 /**
@@ -108,6 +117,9 @@ const RETIRED_GEMINI_MODEL_LABELS = new Map<string, string>([
     ['gemini-3-pro-preview', 'Gemini 3 Pro (Preview)'],
     ['gemini-2.5-pro', 'Gemini 2.5 Pro'],
     ['gemini-2.5-flash', 'Gemini 2.5 Flash'],
+    ['gemini-2.0-flash-lite', 'Gemini 2.0 Flash Lite'],
+    ['gemini-1.5-pro', 'Gemini 1.5 Pro'],
+    ['gemini-1.5-flash', 'Gemini 1.5 Flash'],
 ]);
 
 export function resolveGeminiModel(model?: string | null): string {
@@ -241,6 +253,70 @@ export const GEMINI_MODEL_OPTIONS: GeminiModelOption[] = [
 ];
 
 const GEMINI_MODEL_MAP = new Map(GEMINI_MODEL_OPTIONS.map(option => [option.value, option]));
+
+/**
+ * `/api/generate` が受け付けるモデル指定か（監査 H-4）。
+ *
+ * 受け付けるのは「未指定・空・'default'」「現行の選択肢の ID」「読み替え表にある旧 ID」だけ。
+ * 具体的な ID は**完全一致**で比べる（前後の空白や大文字小文字の違いは別物として拒否する）。
+ * これが無いと、要求の `model` がそのまま Gemini へ渡り、選択肢に無い高額なモデルを
+ * 呼び出し側が自由に指定できる。
+ */
+export function isAllowedGeminiModel(model: unknown): boolean {
+    if (model === undefined || model === null) {
+        return true;
+    }
+    if (typeof model !== 'string') {
+        return false;
+    }
+    const canonicalModel = canonicalizeGeminiModel(model);
+    if (canonicalModel === GEMINI_DEFAULT_MODEL_SENTINEL) {
+        return true;
+    }
+    return GEMINI_MODEL_MAP.has(canonicalModel) || RETIRED_GEMINI_MODELS.has(canonicalModel);
+}
+
+/**
+ * 既定モデルより単価が高いか（入力・出力・長文脈の単価のどれか 1 つでも上回れば高い）。
+ * 単価が分からないモデルは「高い」として扱う（安全側）。引数は読み替え後のモデル ID。
+ */
+export function isPricierThanDefaultGeminiModel(resolvedModelId: string): boolean {
+    if (resolvedModelId === DEFAULT_GEMINI_MODEL) {
+        return false;
+    }
+    const base = GEMINI_MODEL_MAP.get(DEFAULT_GEMINI_MODEL)?.pricing;
+    const pricing = GEMINI_MODEL_MAP.get(resolvedModelId)?.pricing;
+    if (!base || !pricing) {
+        return true;
+    }
+    const maxInput = Math.max(
+        pricing.inputPerMTok,
+        pricing.audioInputPerMTok ?? 0,
+        pricing.longContext?.inputPerMTok ?? 0,
+    );
+    const maxOutput = Math.max(pricing.outputPerMTok, pricing.longContext?.outputPerMTok ?? 0);
+    const baseMaxInput = Math.max(
+        base.inputPerMTok,
+        base.audioInputPerMTok ?? 0,
+        base.longContext?.inputPerMTok ?? 0,
+    );
+    const baseMaxOutput = Math.max(base.outputPerMTok, base.longContext?.outputPerMTok ?? 0);
+    return maxInput > baseMaxInput || maxOutput > baseMaxOutput;
+}
+
+/**
+ * 未ログインの要求で実際に使うモデル（監査 H-4: 未認証の経路から高額モデルを呼ばせない）。
+ *
+ * 既定モデルより単価が高いモデルは既定モデルへ下げる。既定モデル以下の単価のモデルは指定どおり
+ * （安いモデルを選んだ利用者を、高い既定モデルへ引き上げない）。戻り値は読み替え後の具体的な ID。
+ */
+export function resolveGeminiModelForGuest(model?: string | null): { model: string; downgraded: boolean } {
+    const resolvedModel = resolveGeminiModel(model);
+    if (isPricierThanDefaultGeminiModel(resolvedModel)) {
+        return { model: DEFAULT_GEMINI_MODEL, downgraded: true };
+    }
+    return { model: resolvedModel, downgraded: false };
+}
 
 export function getGeminiModelLabel(model?: string | null): string {
     const canonicalModel = canonicalizeGeminiModel(model);

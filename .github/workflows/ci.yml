@@ -6,6 +6,14 @@
 # (変えるときは docs/ops-runbook.md の「復旧後の恒久策」も併せて更新する)。
 #
 # ローカルで同じ手順を再現する: npm ci && npx tsc --noEmit && npm run lint && npm run test
+#
+# Firestore ルールのテスト (監査 M-8)
+#   rules-tests/ は Firestore エミュレータが居ないと skip になる。以前の CI にはエミュレータが無く、
+#   `npm run test` の中で 1 件も走らないまま成功していた (ルールの退行を CI が見ていなかった)。
+#   ここで Java と firebase-tools を入れ、エミュレータの下で全件を走らせる。
+#   `npm run test:rules:ci` は「1 件以上走った・skip 0・失敗 0」でなければ落ちる
+#   (scripts/check-rules-test-results.mjs)。
+#   ローカルで再現する: Java 21 以上と firebase-tools を入れて npm run test:rules:ci
 name: CI
 
 on:
@@ -24,6 +32,8 @@ permissions:
 env:
   NEXT_TELEMETRY_DISABLED: "1"
   CI: "true"
+  # エミュレータを動かす firebase-tools の版 (ローカルで rules-tests を通した版に固定。上げるときはここだけ変える)
+  FIREBASE_TOOLS_VERSION: "15.23.0"
 
 jobs:
   check:
@@ -51,3 +61,25 @@ jobs:
 
       - name: Test
         run: npm run test
+
+      # ---- Firestore ルールのテスト (エミュレータ) ----
+      - name: Setup Java 21 (Firestore エミュレータ用)
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Cache Firestore エミュレータ本体
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/firebase/emulators
+          key: firebase-emulators-${{ runner.os }}-${{ env.FIREBASE_TOOLS_VERSION }}
+
+      - name: Install firebase-tools
+        run: npm install --global "firebase-tools@${FIREBASE_TOOLS_VERSION}"
+
+      - name: Firestore rules test (エミュレータ・skip 0 を検査)
+        run: npm run test:rules:ci
+        env:
+          # エミュレータに繋がらなければ skip ではなく失敗にする (rules-tests/emulator.ts)
+          RULES_TESTS_REQUIRE_EMULATOR: "1"

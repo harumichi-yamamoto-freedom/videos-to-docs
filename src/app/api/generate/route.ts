@@ -1,9 +1,14 @@
 /**
  * POST /api/generate — サーバ経由の文書生成 (#4)。契約は src/lib/generateApiContract.ts。
- * 検査順: 本文 → 主体 (401) → パス/所有権/MIME (400/403) → キー在否 (503) → Storage 存在/サイズ (404/413)
- *        → 時間あたり上限 (429) → 取得 → Gemini (502/504) → 200。
+ * 検査順: 本文 (モデルは許可リスト) → 主体 (401) → 未ログインの上限 (400) → パス/所有権/MIME (400/403)
+ *        → キー在否 (503) → Storage 存在/サイズ (404/413) → 時間あたり上限 (429) → 取得 → Gemini (502/504) → 200。
  * 中止: クライアントが fetch を切ってもサーバ側の処理は継続し得る (仕様として許容)。
+ *
+ * 🔴 費用の天井 (監査 H-4): モデルは「現行の選択肢 + 読み替え表の旧 ID」だけ (constants/geminiModels.ts
+ *    isAllowedGeminiModel)。未ログインはさらにモデル・思考レベル・プロンプト長に上限
+ *    (server/guestGeneratePolicy.ts)、件数は IP ごと + 未ログイン全体 (server/rateLimit.ts)。
  */
+import { canonicalizeGeminiModel, isAllowedGeminiModel } from '@/constants/geminiModels';
 import {
     GENERATE_ALLOWED_MIME_PREFIXES,
     GENERATE_SYNC_MAX_MEDIA_BYTES,
@@ -15,6 +20,7 @@ import { createLogger } from '@/lib/logger';
 import { resolveRequestSubject, type RequestSubject } from '@/server/auth';
 import { GenerateApiError } from '@/server/errors';
 import { assertGeminiConfigured, GeminiServerClient } from '@/server/geminiServer';
+import { applyGuestGeneratePolicy } from '@/server/guestGeneratePolicy';
 import {
     downloadMedia, isOwnedBySubject, parseStoragePath, statMedia, syncGenerateTooLargeMessage,
 } from '@/server/mediaSource';
@@ -63,7 +69,12 @@ export function validateRequestBody(raw: unknown): GenerateRequestBody {
     if (typeof name !== 'string') throw invalid(`プロンプト名が不正です。${reload}`);
     if (typeof content !== 'string') throw invalid(`プロンプト本文が不正です。${reload}`);
     if (content.length > MAX_PROMPT_CONTENT_CHARS) throw invalid('プロンプトが長すぎます。プロンプト本文を短くしてから再試行してください。');
-    if (typeof model !== 'string') throw invalid(`モデル指定が不正です。${reload}`);
+    // 🔴 モデルは許可リストだけ (監査 H-4)。未指定・空・'default' は既定モデル。それ以外は現行の選択肢か
+    //    読み替え表の旧 ID に完全一致するものだけ通す。ここで止めないと、要求の文字列がそのまま Gemini へ渡る。
+    if (!isAllowedGeminiModel(model)) {
+        throw invalid('このプロンプトに設定されているモデルは利用できません。'
+            + 'プロンプトの編集画面でモデルを選び直してから、もう一度変換してください。');
+    }
     if (typeof thinkingLevel !== 'string' || !THINKING_LEVELS.has(thinkingLevel)) {
         throw invalid(`思考レベルの指定が不正です。${reload}`);
     }
@@ -71,7 +82,12 @@ export function validateRequestBody(raw: unknown): GenerateRequestBody {
         storagePath,
         fileName,
         mimeType,
-        prompt: { name, content, model, thinkingLevel: thinkingLevel as GenerateRequestBody['prompt']['thinkingLevel'] },
+        prompt: {
+            name,
+            content,
+            model: canonicalizeGeminiModel(typeof model === 'string' ? model : null),
+            thinkingLevel: thinkingLevel as GenerateRequestBody['prompt']['thinkingLevel'],
+        },
     };
 }
 
@@ -102,6 +118,12 @@ export async function POST(request: Request): Promise<Response> {
     try {
         const body = validateRequestBody(await readJsonBody(request));
         const subject = await resolveRequestSubject(request.headers);
+        // 未ログインだけ: 高額モデル・思考 high を下げ、長すぎるプロンプトは 400 (監査 H-4)
+        const guestPolicy = subject.kind === 'guest' ? applyGuestGeneratePolicy(body.prompt) : null;
+        const prompt = guestPolicy ? guestPolicy.prompt : body.prompt;
+        if (guestPolicy && Object.keys(guestPolicy.adjustments).length > 0) {
+            logger.info('未ログインの上限を適用', guestPolicy.adjustments);
+        }
         assertOwnership(body.storagePath, subject);
         assertGeminiConfigured();
 
@@ -117,7 +139,7 @@ export async function POST(request: Request): Promise<Response> {
             bytes: media.bytes,
             mimeType: body.mimeType,
             fileName: body.fileName,
-            prompt: body.prompt,
+            prompt,
         });
 
         const elapsedMs = Date.now() - startedAt;
@@ -140,6 +162,9 @@ export async function POST(request: Request): Promise<Response> {
             rateCount: rate.count,
             rateLimit: rate.limit,
             sizeBytes: media.sizeBytes,
+            ...(guestPolicy && Object.keys(guestPolicy.adjustments).length > 0
+                ? { guestPolicy: guestPolicy.adjustments }
+                : {}),
         }));
         return jsonResponse(response, 200);
     } catch (error) {
