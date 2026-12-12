@@ -6,11 +6,12 @@
  *    `gemini-transcribe-1` (`background: true`) は Google 側で非同期に走るので、
  *    状態をサーバに持てば**タブ非依存**で完了を拾える。
  *
- * 🔴 このコレクションはサーバ (Admin SDK) だけが書く。クライアントは status API 経由で読む。
+ * 🔴 このコレクションはサーバ (サービスアカウントの権限・Firestore REST) だけが書く。クライアントは status API 経由で読む。
  *    Firestore ルールでクライアントの直接読み書きは禁止する（`firestore.rules`）。
  */
-import { FieldValue, type Firestore } from 'firebase-admin/firestore';
-import { getAdminFirestore } from './firebaseAdmin';
+import {
+    FieldValue, getFirestoreRest, type DocumentData, type FirestoreRestClient,
+} from './google/firestoreRest';
 import { TRANSCRIPTIONS_COLLECTION, type TranscriptionDocStatus } from './transcriptionDocument';
 import { createLogger } from '@/lib/logger';
 import {
@@ -192,7 +193,7 @@ export type TerminalOutcome =
         qualityFailure?: QualityFailureDiagnostics;
     };
 
-const db = (): Firestore => getAdminFirestore();
+const db = (): FirestoreRestClient => getFirestoreRest();
 
 const toMs = (v: unknown): number => {
     try {
@@ -205,7 +206,7 @@ const toMs = (v: unknown): number => {
     }
 };
 
-const parseJob = (id: string, data: FirebaseFirestore.DocumentData | undefined): TranscriptionJob | null => {
+const parseJob = (id: string, data: DocumentData | undefined): TranscriptionJob | null => {
     if (!data || typeof data.docId !== 'string') return null;
 
     const geminiInteractionId = typeof data.geminiInteractionId === 'string' && data.geminiInteractionId

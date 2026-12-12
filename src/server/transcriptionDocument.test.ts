@@ -11,11 +11,9 @@ const doubles = vi.hoisted(() => ({
 }));
 
 vi.mock('@/lib/logger', () => ({ createLogger: () => ({ info: vi.fn(), warn: vi.fn() }) }));
-vi.mock('firebase-admin/firestore', () => ({
+vi.mock('./google/firestoreRest', () => ({
     FieldValue: { serverTimestamp: () => 'SERVER_TS', delete: () => 'DELETE_FIELD' },
-}));
-vi.mock('./firebaseAdmin', () => ({
-    getAdminFirestore: () => ({
+    getFirestoreRest: () => ({
         collection: (name: string) => ({ doc: name === 'transcriptionJobs' ? doubles.jobDoc : doubles.doc }),
         runTransaction: doubles.runTransaction,
     }),

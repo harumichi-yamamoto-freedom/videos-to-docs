@@ -34,7 +34,7 @@ import { resolveRequestSubject } from '@/server/auth';
 import { GenerateApiError } from '@/server/errors';
 import { getGeminiApiKey } from '@/server/geminiServer';
 import { isOwnedBySubject } from '@/server/mediaSource';
-import { getAdminFirestore } from '@/server/firebaseAdmin';
+import { getFirestoreRest } from '@/server/google/firestoreRest';
 import { clientIpFromHeaders } from '@/server/rateLimit';
 import {
     consumeStatusThrottle,
@@ -465,7 +465,7 @@ export async function POST(request: Request): Promise<Response> {
 
         let job: TranscriptionJob | null;
         if (body.docId !== undefined) {
-            const snap = await getAdminFirestore().collection(TRANSCRIPTIONS_COLLECTION).doc(body.docId).get();
+            const snap = await getFirestoreRest().collection(TRANSCRIPTIONS_COLLECTION).doc(body.docId).get();
             if (!snap.exists) throw new GenerateApiError('media_not_found', '文書が見つかりません。');
             const document = snap.data();
             if (!isOwnedBySubject(String(document?.ownerId ?? ''), subject)) {

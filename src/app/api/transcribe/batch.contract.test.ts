@@ -9,7 +9,7 @@
  */
 import { Readable } from 'node:stream';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { FieldValue, Timestamp } from 'firebase-admin/firestore';
+import { FieldValue, Timestamp } from '@/server/google/firestoreRest';
 import {
     TRANSCRIBE_MAX_AUDIO_BYTES,
     TRANSCRIBE_MAX_AUDIO_SEC,
@@ -30,8 +30,10 @@ const documentDb = vi.hoisted(() => ({
     warn: vi.fn(),
 }));
 
-vi.mock('@/server/firebaseAdmin', () => ({
-    getAdminFirestore: () => ({
+// Firestore の窓口だけを差し替える (FieldValue / Timestamp は実物)
+vi.mock('@/server/google/firestoreRest', async (importActual) => ({
+    ...(await importActual<typeof import('@/server/google/firestoreRest')>()),
+    getFirestoreRest: () => ({
         collection: (name: string) => ({
             doc: () => name === 'transcriptionJobs' ? documentDb.jobRef : documentDb.ref,
         }),

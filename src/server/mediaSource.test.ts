@@ -1,25 +1,50 @@
-import { Readable } from 'node:stream';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { GENERATE_MAX_MEDIA_BYTES, GENERATE_SYNC_MAX_MEDIA_BYTES } from '@/lib/generateApiContract';
 
 const doubles = vi.hoisted(() => ({
-    files: new Map<string, { bytes: Buffer; size?: string; contentType?: string }>(),
+    files: new Map<string, { bytes: Buffer; size?: string; contentType?: string; chunkBytes?: number }>(),
+    calls: [] as Array<{ op: string; bucket: string; path: string }>,
+    streams: [] as Array<{ path: string; wasCancelled: () => boolean }>,
     logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
 }));
 
 vi.mock('@/lib/logger', () => ({ createLogger: () => doubles.logger }));
-vi.mock('./firebaseAdmin', () => ({
-    getAdminBucket: () => ({
-        file: (path: string) => ({
-            exists: async () => [doubles.files.has(path)],
-            getMetadata: async () => {
-                const f = doubles.files.get(path)!;
-                return [{ size: f.size ?? String(f.bytes.length), contentType: f.contentType }];
+// Cloud Storage の REST 層だけを差し替える (bucket 名の解決など config は実物)
+vi.mock('./google/gcsRest', () => ({
+    getObjectMetadata: async (bucket: string, path: string) => {
+        doubles.calls.push({ op: 'metadata', bucket, path });
+        const f = doubles.files.get(path);
+        if (!f) return null;
+        return {
+            bucket, name: path, raw: {},
+            sizeBytes: Number(f.size ?? f.bytes.length),
+            ...(f.contentType !== undefined && { contentType: f.contentType }),
+        };
+    },
+    downloadObject: async (bucket: string, path: string) => {
+        doubles.calls.push({ op: 'download', bucket, path });
+        return doubles.files.get(path)!.bytes;
+    },
+    openObjectStream: async (bucket: string, path: string) => {
+        doubles.calls.push({ op: 'stream', bucket, path });
+        const file = doubles.files.get(path)!;
+        const bytes = file.bytes;
+        // 既定は 2 つに割って流す (チャンクをまたいでも繋がることを確かめる)
+        const chunkBytes = file.chunkBytes ?? Math.max(1, Math.ceil(bytes.length / 2));
+        let offset = 0;
+        let cancelled = false;
+        const body = new ReadableStream<Uint8Array>({
+            // 読まれた分だけ流す (実物の応答と同じく、読み手が止まれば先へ進まない)
+            pull(controller) {
+                if (offset >= bytes.length) { controller.close(); return; }
+                controller.enqueue(new Uint8Array(bytes.subarray(offset, offset + chunkBytes)));
+                offset += chunkBytes;
             },
-            download: async () => [doubles.files.get(path)!.bytes],
-            createReadStream: () => Readable.from([doubles.files.get(path)!.bytes]),
-        }),
-    }),
+            cancel() { cancelled = true; },
+        });
+        doubles.streams.push({ path, wasCancelled: () => cancelled });
+        return { body, contentLength: bytes.length };
+    },
 }));
 
 import {
@@ -72,9 +97,32 @@ describe('isOwnedBySubject', () => {
 });
 
 describe('statMedia / downloadMedia', () => {
+    const env = { ...process.env };
     beforeEach(() => {
         doubles.files.clear();
+        doubles.calls.length = 0;
+        doubles.streams.length = 0;
         vi.clearAllMocks();
+        process.env.NEXT_PUBLIC_FIREBASE_STORAGE_BUCKET = 'proj.appspot.com';
+    });
+    afterEach(() => {
+        process.env = { ...env };
+    });
+
+    it('bucket 名が無ければ 503 not_configured (Storage へ問い合わせない)', async () => {
+        delete process.env.NEXT_PUBLIC_FIREBASE_STORAGE_BUCKET;
+        await expect(statMedia('audio/GUEST/x.mp3')).rejects.toMatchObject({ code: 'not_configured', status: 503 });
+        expect(() => openMediaReadStream('audio/GUEST/x.mp3')).toThrow(expect.objectContaining({ code: 'not_configured' }));
+        expect(doubles.calls).toEqual([]);
+    });
+
+    it('設定した bucket のオブジェクトを読む', async () => {
+        doubles.files.set('audio/uid-1/a.mp3', { bytes: Buffer.from('hello') });
+        await downloadMedia(await statMedia('audio/uid-1/a.mp3'));
+        expect(doubles.calls).toEqual([
+            { op: 'metadata', bucket: 'proj.appspot.com', path: 'audio/uid-1/a.mp3' },
+            { op: 'download', bucket: 'proj.appspot.com', path: 'audio/uid-1/a.mp3' },
+        ]);
     });
 
     it('存在しなければ 404 media_not_found', async () => {
@@ -145,11 +193,37 @@ describe('statMedia / downloadMedia', () => {
     it('openMediaReadStream は Storage の読み取りストリームを返す', async () => {
         doubles.files.set('audio/uid-1/stream.mp3', { bytes: Buffer.from('stream-bytes'), contentType: 'audio/mpeg' });
         const stream = openMediaReadStream('audio/uid-1/stream.mp3');
+        // 🔴 読み始めるまで Storage へ要求しない (従来の createReadStream() と同じ)
+        expect(doubles.calls).toEqual([]);
         const chunks: Buffer[] = [];
         for await (const chunk of stream) {
-            chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+            // 読み手 (Gemini への転送) がコピーせずに使えるよう Buffer で渡す
+            expect(Buffer.isBuffer(chunk)).toBe(true);
+            chunks.push(chunk as Buffer);
         }
+        expect(chunks.length).toBe(2);
         expect(Buffer.concat(chunks).toString()).toBe('stream-bytes');
+        expect(doubles.calls).toEqual([{ op: 'stream', bucket: 'proj.appspot.com', path: 'audio/uid-1/stream.mp3' }]);
+    });
+
+    it('openMediaReadStream: 読み手が途中でやめたら、応答の本文を捨てて接続を手放す', async () => {
+        // 先読みで読み切られないよう、十分に多いチャンクに割る
+        doubles.files.set('audio/uid-1/stream.mp3', { bytes: Buffer.alloc(4096, 1), chunkBytes: 16 });
+        const stream = openMediaReadStream('audio/uid-1/stream.mp3');
+        let received = 0;
+        for await (const chunk of stream) {
+            received += (chunk as Buffer).length;
+            break; // 1 チャンク目でやめる
+        }
+        expect(received).toBe(16);
+        await vi.waitFor(() => expect(doubles.streams[0].wasCancelled()).toBe(true));
+    });
+
+    it('openMediaReadStream: Storage が失敗したら、読み取り中の例外として伝わる', async () => {
+        const stream = openMediaReadStream('audio/uid-1/missing.mp3'); // 代役は無いファイルで TypeError になる
+        await expect((async () => {
+            for await (const chunk of stream) expect(chunk).toBeDefined();
+        })()).rejects.toThrow();
     });
 
     it('文言はサイズを切り上げて出す (上限ちょうどに丸めて矛盾させない)', () => {

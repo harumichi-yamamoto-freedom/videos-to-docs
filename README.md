@@ -96,7 +96,7 @@ WebAssembly (FFmpeg.wasm) とGemini AIを使用して、動画・音声から自
 ## 🚀 技術スタック
 
 - **フロントエンド**: Next.js 16 (App Router) + React 19 + TypeScript
-- **サーバ**: Next.js Route Handler `POST /api/generate` (Node ランタイム・firebase-admin) - 認証・所有権・時間あたり上限の確認と Gemini 呼び出し。契約は `src/lib/generateApiContract.ts`、説明は `docs/api-generate.md`
+- **サーバ**: Next.js Route Handler `POST /api/generate` (Node ランタイム・Firestore / Storage は REST、ID トークン検証は `jose`) - 認証・所有権・時間あたり上限の確認と Gemini 呼び出し。契約は `src/lib/generateApiContract.ts`、説明は `docs/api-generate.md`
 - **スタイリング**: Tailwind CSS v4
 - **動画変換**: FFmpeg.wasm (WebAssembly) - ブラウザ内で動画から音声を抽出
 - **AI処理**: Google Gemini 2.5〜3.7モデル - 音声認識と文書生成
@@ -183,7 +183,7 @@ cp .env.example .env.local
 |---|---|---|
 | `NEXT_PUBLIC_FIREBASE_API_KEY` / `_AUTH_DOMAIN` / `_PROJECT_ID` / `_STORAGE_BUCKET` / `_MESSAGING_SENDER_ID` / `_APP_ID` | 公開 (ブラウザに埋め込まれる) | ステップ 3.4 で取得した Firebase Web 設定 6 種 |
 | `GEMINI_API_KEY` | **サーバ専用** | ステップ 4 で取得。`/api/generate` だけが読む。`NEXT_PUBLIC_` が付かないので **ブラウザのバンドルには出ない** |
-| `FIREBASE_SERVICE_ACCOUNT_JSON` | **サーバ専用** | サービスアカウント JSON (1 行 JSON か base64)。`/api/generate` が ID トークン検証・Storage 読取・上限カウンタ更新に使う。**ローカルでは省略可** (未設定なら ADC かエミュレータにフォールバック)。本番 (Vercel) では必須 |
+| `FIREBASE_SERVICE_ACCOUNT_JSON` | **サーバ専用** | サービスアカウント JSON (1 行 JSON か base64)。`/api/generate` と `/api/transcribe/*` が Storage 読取と Firestore の読み書きに使う (ID トークンの検証は Google の公開鍵で行うので鍵は使わない)。代わりに `FIREBASE_CLIENT_EMAIL` + `FIREBASE_PRIVATE_KEY` の 2 つに分けて置くこともできる。**ローカルでは省略可** (未設定なら ADC のファイルかエミュレータにフォールバック)。本番 (Vercel) では必須 |
 | `FIRESTORE_EMULATOR_HOST` / `FIREBASE_AUTH_EMULATOR_HOST` / `FIREBASE_STORAGE_EMULATOR_HOST` | ローカルのみ | Firebase エミュレータを使うときだけ。Vercel には設定しない |
 
 ⚠️ **`NEXT_PUBLIC_GEMINI_API_KEY` は廃止**されました。コードは読みません。以前この変数を設定していた環境 (Vercel・`.env.local`) からは削除し、そのキーは公開 JS に載っていたので Google AI Studio で失効させてください (`docs/ops-runbook.md` §5.4)。
@@ -422,7 +422,7 @@ npx tsx scripts/create-admin.ts ylSoKJnLhQPgxcjdodQSOyqO5ym1
    │    audio/{uid or GUEST}/{timestamp}_{name}.mp3   (storage.rules: 100MB・audio/*)
    │
    └─ POST /api/generate ─────────────────→ src/app/api/generate/route.ts
-        { storagePath, fileName,              ├ Authorization: Bearer <ID token> を firebase-admin で検証 (無ければ GUEST)
+        { storagePath, fileName,              ├ Authorization: Bearer <ID token> を jose で検証 (無ければ GUEST)
           mimeType, prompt }                  ├ storagePath の ownerId が自分か確認 (403)
         Authorization: Bearer <ID token>      ├ adminSettings.rateLimit.documentsPerHour を rateLimits/{subject} で強制 (429)
                                               ├ Storage からファイルを読む (404 / 413)
@@ -472,7 +472,7 @@ src/
 │   ├── generateApiContract.ts # /api/generate の契約 (型・定数)。サーバとクライアントが共有
 │   ├── inlineMediaBudget.ts   # inline / Files API の切替判定 (サーバとクライアントが共有)
 │   └── constants・utils
-└── server/                    # サーバ専用 (firebase-admin・Gemini SDK・rate limit)。ブラウザには bundle されない
+└── server/                    # サーバ専用 (google/ = Firestore・Storage の REST と jose、Gemini SDK・rate limit)。ブラウザには bundle されない
     ├── firebaseAdmin.ts / auth.ts / mediaSource.ts
     ├── geminiServer.ts / rateLimit.ts
     └── (テストは同階層)
