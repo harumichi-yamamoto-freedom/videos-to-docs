@@ -7,21 +7,30 @@ import { openHome, resetEmulators } from '../helpers';
  *
  * 🔴 2026-09-22 の実測で、自動生成後も左は「全文文字起こし」だけのまま止まっていた（2 つの読み込みが独立していた）。
  *    PromptListSidebar.onDefaultsInitialized → usePromptManagement.reloadPrompts で直した。この検査はその回帰。
+ *
+ * 🔴 2026-12-12（監査 M-7）: 未ログインの利用者は「既定」(isDefault: true) のプロンプトを作れない
+ *    （firestore.rules）。未ログインの初回訪問が自動生成するのはテンプレートの写し (isDefault: false) で、
+ *    自動選択はされない（自動選択は管理者が配った既定だけ = usePromptManagement）。
+ *    管理者が管理画面で既定プロンプトを保存すると、同じ文書が既定に昇格して自動選択されるようになる。
  */
 test.beforeEach(async () => {
     await resetEmulators(); // 種まきしない = 空の DB
 });
 
-test('空の DB でも、自動生成された既定プロンプトが選択肢に現れて既定が 1 つ選ばれる', async ({ page }) => {
+test('空の DB でも、自動生成されたテンプレートのプロンプトが選択肢に現れる（未ログインが作った写しは自動選択しない）', async ({ page }) => {
     await openHome(page);
     const fieldset = page.getByRole('group', { name: '適用するプロンプトを選ぶ' });
     // 右の一覧が自動生成を終える
     await expect(page.getByText(/[1-9]\d*件のプロンプト/)).toBeVisible({ timeout: 30_000 });
-    // 左にも同じ既定プロンプトが出る（テンプレート名の 1 つ）
-    await expect(fieldset.getByLabel('お客様情報')).toBeVisible({ timeout: 30_000 });
-    // isDefault の先頭が 1 つだけ自動選択される
-    const checked = await fieldset.getByRole('checkbox', { checked: true }).count();
-    expect(checked).toBe(1);
+    // 左にも同じプロンプトが出る（テンプレート名の 1 つ）。選べる状態になっている
+    const template = fieldset.getByLabel('お客様情報');
+    await expect(template).toBeVisible({ timeout: 30_000 });
+    await expect(template).toBeEnabled();
+    // 未ログインが作った写しは既定ではないので、勝手には選ばれない（監査 M-7）
+    expect(await fieldset.getByRole('checkbox', { checked: true }).count()).toBe(0);
+    // 利用者が選べば選択される
+    await template.check();
+    expect(await fieldset.getByRole('checkbox', { checked: true }).count()).toBe(1);
 });
 
 test('プロンプトを新規作成すると、選択肢と一覧の両方に即座に出る', async ({ page }) => {

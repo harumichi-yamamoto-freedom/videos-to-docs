@@ -29,6 +29,16 @@ export const CLIENT_ERRORS_COLLECTION = 'clientErrors';
 export const MAX_MESSAGE_LENGTH = 1000;
 /** stack の保存上限 (文字数) */
 export const MAX_STACK_LENGTH = 8000;
+/**
+ * その他の文字列の保存上限 (文字数)。
+ * 🔴 firestore.rules の clientErrors は未知のキーと長すぎる値を拒否する (url 8000・filename 4000・
+ *    userAgent 2000・code 200)。ここの上限はそれより十分小さく取り、長い URL などで記録が丸ごと
+ *    拒否されないようにする。ルール側の上限を下げるときは、ここも合わせて下げる。
+ */
+export const MAX_URL_LENGTH = 2000;
+export const MAX_FILENAME_LENGTH = 2000;
+export const MAX_USER_AGENT_LENGTH = 1000;
+export const MAX_CODE_LENGTH = 100;
 
 const DEFAULT_THROTTLE_MS = 60_000;
 const DEFAULT_MAX_REPORTS_PER_PAGE = 20;
@@ -40,7 +50,11 @@ const DEFAULT_MAX_REPORTS_PER_PAGE = 20;
  */
 export type ClientErrorSource = 'window.error' | 'unhandledrejection' | 'audio_conversion';
 
-/** 捕捉済み失敗に添える数値・文言 (Firestore へそのまま入れるので入れ子にしない) */
+/**
+ * 捕捉済み失敗に添える数値・文言 (Firestore へそのまま入れるので入れ子にしない)。
+ * 🔴 実際に保存できるキーは firestore.rules の clientErrors (validContext) が決める。
+ *    顧客由来の文字列 (ファイル名・本文) は入れない。
+ */
 export type ClientErrorContext = Record<string, string | number | boolean>;
 
 /** logger.error のメタデータ兼 Firestore へ送る本文 (undefined のキーは送信前に落とす) */
@@ -258,13 +272,13 @@ function finalize(draft: ReportDraft): ClientErrorReport {
         stack: draft.stack === undefined ? undefined : truncate(draft.stack, MAX_STACK_LENGTH),
         source: draft.source,
         context: draft.context,
-        url: window.location.href,
+        url: truncate(window.location.href, MAX_URL_LENGTH),
         timestamp: new Date().toISOString(),
-        filename: draft.filename,
+        filename: draft.filename === undefined ? undefined : truncate(draft.filename, MAX_FILENAME_LENGTH),
         lineno: draft.lineno,
         colno: draft.colno,
-        code: draft.code,
-        userAgent: typeof navigator !== 'undefined' ? navigator.userAgent : undefined,
+        code: draft.code === undefined ? undefined : truncate(draft.code, MAX_CODE_LENGTH),
+        userAgent: typeof navigator !== 'undefined' ? truncate(navigator.userAgent, MAX_USER_AGENT_LENGTH) : undefined,
         userId: getCurrentUserId(),
         ownerType: getOwnerType(),
     };

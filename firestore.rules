@@ -203,6 +203,13 @@ service cloud.firestore {
 
     // プロンプトコレクションのルール
     match /prompts/{promptId} {
+      // 書き込み後の isDefault が「無い」か、ちょうど false か。
+      //   true だけでなく 1 や文字列も通さない (読み側は truthy で既定扱いにするため)。
+      function isDefaultAbsentOrFalse() {
+        return !('isDefault' in request.resource.data)
+          || request.resource.data.isDefault == false;
+      }
+
       // 読み取り(単体): 存在確認は誰でも可能、存在する場合は所有権チェック、
       //   または承認済み上司による部下コンテンツの閲覧
       allow get: if !exists(/databases/$(database)/documents/prompts/$(promptId))
@@ -214,7 +221,14 @@ service cloud.firestore {
       allow list: if canListExisting();
 
       // 作成: ゲスト/ユーザーによる通常作成、または管理者によるゲストデフォルトプロンプト作成
-      allow create: if isGuestCreate()
+      //
+      // 🔴 ゲスト共有プロンプトを isDefault: true で作れるのは管理者だけ (監査 M-7・2026-12-12)。
+      //    ゲスト共有の既定 (isDefault: true) は、全ゲストの「最初から選ばれているプロンプト」と
+      //    「編集・削除できない共通プロンプト」の表示を決め、管理者以外は変更も削除もできない。
+      //    未認証者が自分で立てられると、任意の本文を既定として全ゲストに固定できてしまう。
+      //    ユーザー専有プロンプト (ownerType: "user") の isDefault は本人の画面にしか効かないので
+      //    制限しない (新規登録時の既定プロンプト作成 prompts.createDefaultPromptsForUser が true で作る)。
+      allow create: if (isGuestCreate() && isDefaultAbsentOrFalse())
         || isUserCreate()
         || (isSuperuser()
             && request.resource.data.ownerType == "guest"
@@ -222,11 +236,21 @@ service cloud.firestore {
             && request.resource.data.isDefault == true);
 
       // 更新: 通常の更新(移行期フォールバック無し)、または管理者によるゲストデフォルトプロンプト更新
+      //
+      // 🔴 ゲスト共有プロンプトは、更新「後」の isDefault も管理者以外は「無い」か false に限る (M-7)。
+      //    以前は既存値の isDefault しか見ておらず、誰でも本文の書き換えと同じ更新で
+      //    isDefault: true を立てて、その改ざんを固定できた。
+      //    ユーザー専有プロンプトは本人しか更新できず (canMutateExisting)、isDefault も本人のものなので
+      //    制限しない (本人が自分の既定プロンプトを編集する更新は isDefault: true のまま届く)。
+      //    isSuperuser() は users の読み取りを伴うので、必要なときだけ評価されるよう最後に置く。
       allow update: if (canMutateExisting()
         && ownershipUnchanged()
         && !(resource.data.keys().hasAll(['ownerType', 'isDefault'])
             && resource.data.ownerType == "guest"
-            && resource.data.isDefault == true))
+            && resource.data.isDefault == true)
+        && (resource.data.ownerType != "guest"
+            || isDefaultAbsentOrFalse()
+            || isSuperuser()))
         || (isSuperuser()
             && resource.data.keys().hasAll(['ownerType', 'isDefault'])
             && resource.data.ownerType == "guest"
@@ -264,7 +288,58 @@ service cloud.firestore {
     }
 
     // users コレクション
+    //
+    // 🔴 このコレクションの email / uid は「上司を追加」の検索 (userManagement.getUserByEmail) が
+    //    身元の根拠として使う。本人が自由に書けると、他人のメールアドレスを名乗って上司に
+    //    指名され、承認して部下の全文書を読める (監査 H-1・2026-12-12)。
+    //    → email は Auth の ID トークンの email、uid は文書 ID に固定する。
+    //    createdAt は管理画面の一覧 (orderBy / toDate) が頼るので不変にする (監査 M-9)。
+    //
+    // 書き手 (src/lib/userManagement.ts・src/lib/firestore.ts) が送る形との整合:
+    //   - 作成: { uid, email, superuser:false, createdAt:serverTimestamp(), lastLoginAt, promptCount,
+    //            documentCount, displayName? }
+    //   - 更新: merge で lastLoginAt / displayName / (自己修復の uid・email)、または
+    //            promptCount / documentCount だけ。email・uid・createdAt は既存値がそのまま残る。
+    //   旧クライアント (開いたままのタブ) は email を user.email そのまま (小文字化しない) で送るので、
+    //   トークンとの比較は大文字小文字を区別しない。
     match /users/{userId} {
+      // 値が Auth の ID トークンのメールアドレスと一致するか (大文字小文字は区別しない)。
+      // トークンに email が無い主体 (このアプリの認証方式では発生しない) は閉じる (fail-closed)。
+      function emailMatchesAuthToken(email) {
+        return 'email' in request.auth.token
+          && request.auth.token.email is string
+          && email is string
+          && email.lower() == request.auth.token.email.lower();
+      }
+
+      // 更新時の uid: 在るなら必ず文書 ID と一致。
+      //   旧 doc に uid が無い場合に限り「無いまま」の更新を許す (後から正しい値を入れるのは可・消すのは不可)。
+      function uidCanonicalOnUpdate() {
+        return ('uid' in request.resource.data)
+          ? request.resource.data.uid == userId
+          : !('uid' in resource.data);
+      }
+
+      // 更新時の email: 「既存値のまま」か「自分の Auth のメールアドレスへ直す」のどちらかだけ。
+      //   既存値のままを許すのは、ルール導入前から在る doc の lastLoginAt / 件数の更新を止めないため
+      //   (既存 doc の email を別の値へ書き換えることは、これで全て閉じる)。消すのは不可。
+      function emailUnchangedOrOwnOnUpdate() {
+        return ('email' in request.resource.data)
+          ? (('email' in resource.data && request.resource.data.email == resource.data.email)
+              || emailMatchesAuthToken(request.resource.data.email))
+          : !('email' in resource.data);
+      }
+
+      // 更新時の createdAt: 既に在れば変更も削除も不可。
+      //   旧 doc に無い場合だけ、サーバ時刻 (serverTimestamp) で 1 回だけ入れられる。
+      function createdAtImmutableOnUpdate() {
+        return ('createdAt' in resource.data)
+          ? ('createdAt' in request.resource.data
+              && request.resource.data.createdAt == resource.data.createdAt)
+          : (!('createdAt' in request.resource.data)
+              || request.resource.data.createdAt == request.time);
+      }
+
       // ログイン済みユーザーは誰のプロファイルでも読み取り可能
       allow get: if request.auth != null;
 
@@ -276,25 +351,41 @@ service cloud.firestore {
       //    の 2 本に分かれていた。同一メソッドの複数 allow は OR なので後者だけが実効になり、
       //    ログイン済みなら誰でも orderBy('email') + limit(1) + startAfter の反復で全ユーザーの
       //    email / displayName / superuser を列挙できた (2026-09-22 レビュー)。1 本にまとめる。
+      // 🔴 `hasAll(['email'])` だけでは等値に絞れない (エミュレータ実測 2026-12-12・監査 M-8)。
+      //    list の仮想 doc は不等号 (>=, >, <, !=, not-in) でも「email が在る」と評価されるので、
+      //    where('email','>=','a') + orderBy('email') + startAfter + limit(1) の反復で、同じ全件列挙が
+      //    できていた。フィールドの「値」を見る条件 (is string) を足すと、値が 1 つに定まる等値
+      //    (== と、等値の和である in) だけが通り、不等号は評価できずに閉じる。
+      //    rules-tests/firestore.users.test.ts が両方を実ルールで確かめる。この条件を外さないこと。
       allow list: if isSuperuser()
         || (request.auth != null
             && request.query.limit <= 1
-            && resource.data.keys().hasAll(['email']));
+            && resource.data.keys().hasAll(['email'])
+            && resource.data.email is string);
 
       // ユーザープロファイルの作成（自分のみ・superuser を true で作ることはできない）
       //   update だけを守っても delete→create の作り直しで迂回できるため、create でも
       //   superuser フィールドを「無い」か「false」に限定する (S1-1 #3・エミュレータ実証 2026-09-03)。
       //   管理者への昇格は firebase-admin (scripts/create-admin.ts) 専任。
+      //   uid は文書 ID、email は Auth のメールアドレス、createdAt はサーバ時刻に固定する (H-1 / M-9)。
+      //   作り直し (delete → create) でも同じ条件を通るので、偽の email / uid / createdAt は入れられない。
       allow create: if request.auth != null
         && request.auth.uid == userId
+        && request.resource.data.uid == userId
+        && emailMatchesAuthToken(request.resource.data.email)
+        && request.resource.data.createdAt == request.time
         && (!('superuser' in request.resource.data)
             || request.resource.data.superuser == false);
 
       // ユーザープロファイルの更新（自分のみ、superuserフィールドは変更不可）
+      //   uid / email / createdAt は上の関数のとおり不変 (H-1 / M-9)。
       allow update: if request.auth != null
         && request.auth.uid == userId
         && (!request.resource.data.keys().hasAll(['superuser']) ||
-            resource.data.superuser == request.resource.data.superuser);
+            resource.data.superuser == request.resource.data.superuser)
+        && uidCanonicalOnUpdate()
+        && emailUnchangedOrOwnOnUpdate()
+        && createdAtImmutableOnUpdate();
 
       // 削除: 自分のプロファイルのみ削除可能
       allow delete: if request.auth != null && request.auth.uid == userId;
@@ -330,12 +421,68 @@ service cloud.firestore {
     // clientErrors コレクション (S2-8 #13: クライアント未捕捉エラーの best-effort 収集)
     // 書き手は src/lib/clientErrorReporter.ts のみ。userId は本人 uid か未ログインの 'GUEST' に限定し
     // (auditLogs と同方針)、必須フィールドの欠落した形は受け付けない。更新・削除は誰もできない。
+    //
+    // 🔴 許可する形は clientErrorReporter.ts の ClientErrorReport (+ createdAt) と 1 対 1 に揃える。
+    //    送信側は失敗を握りつぶすので、食い違うと記録が 1 件も残らないまま気づけない
+    //    (監査 M-6: 'audio_conversion' が許可リストに無く、音声変換の失敗記録が全て拒否されていた)。
+    //    送信側の形を変えるときは、このルールと rules-tests/firestore.clientErrors.test.ts を同時に直す
+    //    (テストは送信側の実コードが作る形をそのままエミュレータへ書いて確かめる)。
+    //
+    // 未認証でも書けるコレクションなので、未知のキーと巨大な値は受け付けない (監査 L-9)。
+    //   上限は送信側の切り詰め (message 1000 字・stack 8000 字) より十分大きく取ってある。
+    //   context は音声変換の数字だけ。顧客のファイル名 (fileName) は入れさせない。
     match /clientErrors/{errorId} {
+      function optionalString(data, key, maxSize) {
+        return !(key in data) || (data[key] is string && data[key].size() <= maxSize);
+      }
+
+      function optionalNumber(data, key) {
+        return !(key in data) || data[key] is number;
+      }
+
+      function optionalBool(data, key) {
+        return !(key in data) || data[key] is bool;
+      }
+
+      function validContext(data) {
+        return !('context' in data)
+          || (data.context is map
+              && data.context.keys().hasOnly([
+                'extension', 'sizeBytes', 'bitrate', 'sampleRate',
+                'attempt', 'workerDead', 'execCount', 'generation'
+              ])
+              && optionalString(data.context, 'extension', 16)
+              && optionalNumber(data.context, 'sizeBytes')
+              && optionalString(data.context, 'bitrate', 16)
+              && optionalNumber(data.context, 'sampleRate')
+              && optionalNumber(data.context, 'attempt')
+              && optionalBool(data.context, 'workerDead')
+              && optionalNumber(data.context, 'execCount')
+              && optionalNumber(data.context, 'generation'));
+      }
+
       allow create: if request.resource.data.userId == (request.auth != null ? request.auth.uid : 'GUEST')
         && request.resource.data.keys().hasAll(['message', 'source', 'url', 'timestamp', 'userId', 'ownerType', 'createdAt'])
+        && request.resource.data.keys().hasOnly([
+          'message', 'stack', 'source', 'context', 'url', 'timestamp', 'filename',
+          'lineno', 'colno', 'code', 'userAgent', 'userId', 'ownerType', 'createdAt'
+        ])
         && request.resource.data.message is string
         && request.resource.data.message.size() <= 4000
-        && request.resource.data.source in ['window.error', 'unhandledrejection'];
+        && request.resource.data.source in ['window.error', 'unhandledrejection', 'audio_conversion']
+        && request.resource.data.url is string
+        && request.resource.data.url.size() <= 8000
+        && request.resource.data.timestamp is string
+        && request.resource.data.timestamp.size() <= 64
+        && request.resource.data.ownerType in ['user', 'guest']
+        && request.resource.data.createdAt == request.time
+        && optionalString(request.resource.data, 'stack', 16000)
+        && optionalString(request.resource.data, 'filename', 4000)
+        && optionalString(request.resource.data, 'code', 200)
+        && optionalString(request.resource.data, 'userAgent', 2000)
+        && optionalNumber(request.resource.data, 'lineno')
+        && optionalNumber(request.resource.data, 'colno')
+        && validContext(request.resource.data);
       allow read: if isSuperuser();
     }
 
@@ -433,6 +580,13 @@ service cloud.firestore {
     //    Admin SDK はルールをバイパスするので、ここは明示的に全拒否にして意図を固定する
     //    (rateLimits と同じく、既定拒否に頼らず「クライアントからは触れない」を宣言する)。
     match /transcriptionJobs/{jobId} {
+      allow read, write: if false;
+    }
+
+    // 時間あたり上限の計数 (src/server/rateLimit.ts)。サーバ (Admin SDK) 専用。
+    // 既定拒否でも閉じているが、上のコメントが言う「明示的に全拒否」を実際のルールにする
+    // (クライアントから書けると、他人の枠を使い切らせることも、自分の枠を消すこともできる)。
+    match /rateLimits/{subject} {
       allow read, write: if false;
     }
   }

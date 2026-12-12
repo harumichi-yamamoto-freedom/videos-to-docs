@@ -179,11 +179,18 @@ describe('firestore.rules: allow 式の完全一致', () => {
     });
 
     it('prompts: 書込み系は所有者(変異はフォールバック無し)+管理者のゲスト既定物のみ', () => {
+        // 監査 M-7 (2026-12-12): ゲスト共有プロンプトを isDefault: true にできるのは管理者だけ。
+        //   create: 未ログインの作成は isDefault が「無い」か false のときだけ (管理者の分岐は従来どおり)。
+        //   update: ゲスト共有の doc を書き換える者は、isDefault を「無い」か false に保つか、管理者であること。
+        //   実ルールでの挙動は rules-tests/firestore.prompts.test.ts がエミュレータで確かめる。
+        expect(extractReturnExpression('isDefaultAbsentOrFalse')).toBe(
+            "!('isDefault' in request.resource.data) || request.resource.data.isDefault == false",
+        );
         expect(prompts.create).toBe(
-            'isGuestCreate() || isUserCreate() || (isSuperuser() && request.resource.data.ownerType == "guest" && request.resource.data.ownerId == "GUEST" && request.resource.data.isDefault == true)',
+            '(isGuestCreate() && isDefaultAbsentOrFalse()) || isUserCreate() || (isSuperuser() && request.resource.data.ownerType == "guest" && request.resource.data.ownerId == "GUEST" && request.resource.data.isDefault == true)',
         );
         expect(prompts.update).toBe(
-            '(canMutateExisting() && ownershipUnchanged() && !(resource.data.keys().hasAll([\'ownerType\', \'isDefault\']) && resource.data.ownerType == "guest" && resource.data.isDefault == true)) || (isSuperuser() && resource.data.keys().hasAll([\'ownerType\', \'isDefault\']) && resource.data.ownerType == "guest" && resource.data.isDefault == true && ownershipUnchanged())',
+            '(canMutateExisting() && ownershipUnchanged() && !(resource.data.keys().hasAll([\'ownerType\', \'isDefault\']) && resource.data.ownerType == "guest" && resource.data.isDefault == true) && (resource.data.ownerType != "guest" || isDefaultAbsentOrFalse() || isSuperuser())) || (isSuperuser() && resource.data.keys().hasAll([\'ownerType\', \'isDefault\']) && resource.data.ownerType == "guest" && resource.data.isDefault == true && ownershipUnchanged())',
         );
         expect(prompts.delete).toBe(
             '(canMutateExisting() && !(resource.data.keys().hasAll([\'ownerType\', \'isDefault\']) && resource.data.ownerType == "guest" && resource.data.isDefault == true)) || (isSuperuser() && resource.data.keys().hasAll([\'ownerType\', \'isDefault\']) && resource.data.ownerType == "guest" && resource.data.isDefault == true)',
@@ -248,12 +255,32 @@ describe('firestore.rules: allow 式の完全一致', () => {
     it('users: create は本人かつ superuser が「無い」か false のみ(delete→create の作り直しで昇格できない)、update は superuser 不変', () => {
         // S1-1 (#3): 旧ルールは create/delete に superuser の制約が無く、任意の登録ユーザーが自分の doc を
         // superuser:true で作る(または削除して作り直す)だけで管理者になれた。エミュレータ実証 2026-09-03。
-        expect(users.create).toBe(
-            "request.auth != null && request.auth.uid == userId && (!('superuser' in request.resource.data) || request.resource.data.superuser == false)",
-        );
-        expect(users.update).toBe(
-            "request.auth != null && request.auth.uid == userId && (!request.resource.data.keys().hasAll(['superuser']) || resource.data.superuser == request.resource.data.superuser)",
-        );
+        // 監査 H-1 / M-9 (2026-12-12): 身元の欄 (uid / email / createdAt) の条件を && で足した。
+        //   superuser の条件は従来の式のまま残っていること (|| で迂回できないこと) を連鎖の要素として確かめる。
+        //   実ルールでの挙動は rules-tests/firestore.users.test.ts がエミュレータで確かめる。
+        expectJunction(users.create, '&&', [
+            'request.auth != null',
+            'request.auth.uid == userId',
+            'request.resource.data.uid == userId',
+            'emailMatchesAuthToken(request.resource.data.email)',
+            'request.resource.data.createdAt == request.time',
+            "(!('superuser' in request.resource.data) || request.resource.data.superuser == false)",
+        ]);
+        expectJunction(users.update, '&&', [
+            'request.auth != null',
+            'request.auth.uid == userId',
+            "(!request.resource.data.keys().hasAll(['superuser']) || resource.data.superuser == request.resource.data.superuser)",
+            'uidCanonicalOnUpdate()',
+            'emailUnchangedOrOwnOnUpdate()',
+            'createdAtImmutableOnUpdate()',
+        ]);
+        // email の照合は ID トークンの email (大文字小文字は無視)。トークンに email が無ければ通さない
+        expectJunction(extractReturnExpression('emailMatchesAuthToken'), '&&', [
+            "'email' in request.auth.token",
+            'request.auth.token.email is string',
+            'email is string',
+            'email.lower() == request.auth.token.email.lower()',
+        ]);
         expect(users.delete).toBe('request.auth != null && request.auth.uid == userId');
         // 昇格経路は create / update の 2 本だけ: 他の書込み許可文(write / set 等)が増えたら錠を落とす。
         expect(Object.keys(users).sort()).toEqual(['create', 'delete', 'update']);

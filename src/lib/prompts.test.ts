@@ -30,6 +30,8 @@ const mocks = vi.hoisted(() => {
         getDefaultPrompts: vi.fn(),
         loggerError: vi.fn(),
         loggerInfo: vi.fn(),
+        /** 現在の認証主体。既定は管理者 (ログイン利用者)。ゲストの検査だけ差し替える */
+        auth: { userId: 'admin-1', ownerType: 'user' as 'user' | 'guest' },
     };
 });
 
@@ -52,8 +54,8 @@ vi.mock('firebase/firestore', () => ({
 
 vi.mock('./firebase', () => ({ db: mocks.database }));
 vi.mock('./auth', () => ({
-    getCurrentUserId: () => 'admin-1',
-    getOwnerType: () => 'user',
+    getCurrentUserId: () => mocks.auth.userId,
+    getOwnerType: () => mocks.auth.ownerType,
 }));
 vi.mock('./auditLog', () => ({ logAudit: vi.fn() }));
 vi.mock('./userManagement', () => ({ updateUserStats: vi.fn() }));
@@ -65,7 +67,7 @@ vi.mock('./adminSettings', async importOriginal => {
     return { ...actual, getDefaultPrompts: mocks.getDefaultPrompts };
 });
 
-import { syncGuestDefaultPrompts } from './prompts';
+import { addDefaultPrompts, createDefaultPromptsForUser, initializeDefaultPrompts, syncGuestDefaultPrompts } from './prompts';
 
 /*
  * 実装と同じ決定論的 ID 規則をここにも写す。ID 規則が変わると既存のゲスト doc を
@@ -236,5 +238,74 @@ describe('syncGuestDefaultPrompts (S2-5 差分 upsert)', () => {
         await expect(syncGuestDefaultPrompts())
             .rejects.toThrow('ゲストデフォルトプロンプトの同期に失敗しました');
         expect(mocks.loggerError).toHaveBeenCalled();
+    });
+});
+
+/*
+ * 監査 M-7: ゲスト共有プロンプトの isDefault: true は管理者の同期だけが立てる
+ * (firestore.rules が管理者以外の書き込みを拒否する。rules-tests/firestore.prompts.test.ts)。
+ * クライアントがテンプレートから作るとき、true を付けるのはユーザー専有だけ。
+ * ここが true のままだと、空の DB に来たゲストの初期化が丸ごと permission-denied になり、
+ * プロンプトが 1 件も出ない。
+ */
+describe('テンプレートから作るプロンプトの isDefault (M-7)', () => {
+    beforeEach(() => {
+        vi.clearAllMocks();
+        mocks.auth.userId = 'admin-1';
+        mocks.auth.ownerType = 'user';
+        mocks.getDefaultPrompts.mockResolvedValue([template('希望条件', '希望条件を整理')]);
+        mocks.getDocs.mockResolvedValue({ empty: true, docs: [], forEach: () => undefined });
+        mocks.getDoc.mockResolvedValue({ exists: () => false });
+        mocks.setDoc.mockResolvedValue(undefined);
+    });
+
+    it('ゲストの初期化は、通常のゲスト共有プロンプト (isDefault: false) として作る', async () => {
+        mocks.auth.userId = 'GUEST';
+        mocks.auth.ownerType = 'guest';
+
+        await initializeDefaultPrompts('guest', 'GUEST');
+
+        expect(mocks.setDoc).toHaveBeenCalledTimes(1);
+        expect(mocks.setDoc).toHaveBeenCalledWith(
+            expect.objectContaining({ id: guestDefaultId('希望条件') }),
+            expect.objectContaining({
+                name: '希望条件', isDefault: false, ownerType: 'guest', ownerId: 'GUEST', createdBy: 'GUEST',
+            }),
+        );
+        expect(mocks.loggerError).not.toHaveBeenCalled();
+    });
+
+    it('ログイン利用者の初期化は、本人専有の既定 (isDefault: true) として作る', async () => {
+        mocks.auth.userId = 'user-1';
+        mocks.auth.ownerType = 'user';
+
+        await initializeDefaultPrompts('user', 'user-1');
+
+        expect(mocks.setDoc).toHaveBeenCalledTimes(1);
+        expect(mocks.setDoc.mock.calls[0][1]).toMatchObject({
+            name: '希望条件', isDefault: true, ownerType: 'user', ownerId: 'user-1', createdBy: 'user-1',
+        });
+    });
+
+    it('新規登録時の既定プロンプト (createDefaultPromptsForUser) は isDefault: true のまま', async () => {
+        await createDefaultPromptsForUser('user-2', 'user');
+
+        expect(mocks.setDoc).toHaveBeenCalledTimes(1);
+        expect(mocks.setDoc.mock.calls[0][1]).toMatchObject({
+            isDefault: true, ownerType: 'user', ownerId: 'user-2',
+        });
+    });
+
+    it('「既定プロンプトを追加」は、ログイン利用者なら true・ゲストなら false で作る', async () => {
+        mocks.auth.userId = 'user-3';
+        mocks.auth.ownerType = 'user';
+        await addDefaultPrompts();
+        expect(mocks.setDoc.mock.calls[0][1]).toMatchObject({ isDefault: true, ownerType: 'user', ownerId: 'user-3' });
+
+        mocks.setDoc.mockClear();
+        mocks.auth.userId = 'GUEST';
+        mocks.auth.ownerType = 'guest';
+        await addDefaultPrompts();
+        expect(mocks.setDoc.mock.calls[0][1]).toMatchObject({ isDefault: false, ownerType: 'guest', ownerId: 'GUEST' });
     });
 });

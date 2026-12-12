@@ -57,6 +57,23 @@ function generateDefaultPromptId(ownerId: string, templateName: string): string 
     return `default_${ownerId}_${hash}`;
 }
 
+/**
+ * テンプレートから作るプロンプトに `isDefault: true` を付けるか。
+ *
+ * 付けるのはユーザー専有 (ownerType: 'user') だけ。本人の画面で「最初から選ばれているプロンプト」を
+ * 決める印で、他人には効かない。
+ *
+ * 🔴 ゲスト共有 (ownerType: 'guest') には付けない。ゲスト共有の isDefault: true は、全ゲストの
+ *    既定の選択と「編集・削除できない共通プロンプト」の表示を決めるので、立てられるのは管理者の同期
+ *    (syncGuestDefaultPrompts) だけ。firestore.rules が管理者以外の書き込みを拒否する (監査 M-7)。
+ *    未ログインの初回訪問でゲスト共有プロンプトが 1 件も無いときは、テンプレートの写しを通常の
+ *    ゲスト共有プロンプト (isDefault: false) として作る。管理者が既定プロンプトを保存すると、
+ *    同じ決定論的 ID の doc が既定 (isDefault: true) で置き換わる。
+ */
+function isDefaultFlagForOwner(ownerType: 'guest' | 'user'): boolean {
+    return ownerType === 'user';
+}
+
 async function ensureDefaultPromptExists(
     template: DefaultPromptTemplate,
     ownerId: string,
@@ -93,7 +110,7 @@ async function ensureDefaultPromptExists(
         content: template.content,
         model: canonicalizeGeminiModel(template.model),
         thinkingLevel: canonicalizeThinkingLevel(template.thinkingLevel),
-        isDefault: true,
+        isDefault: isDefaultFlagForOwner(ownerType),
         ownerType,
         ownerId,
         createdBy,
@@ -336,7 +353,7 @@ async function addDefaultPrompt(
         content: template.content,
         model: canonicalizeGeminiModel(template.model),
         thinkingLevel: canonicalizeThinkingLevel(template.thinkingLevel),
-        isDefault: true,
+        isDefault: isDefaultFlagForOwner(ownerType),
         ownerType,
         ownerId,
         createdBy,

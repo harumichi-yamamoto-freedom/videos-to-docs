@@ -93,9 +93,12 @@ export default function UsersPanel() {
                             </thead>
                             <tbody className="divide-y divide-gray-200">
                                 {users.map((user) => {
-                                    const createdAt = user.createdAt instanceof Date
-                                        ? user.createdAt
-                                        : user.createdAt.toDate();
+                                    // 登録日が欠けた・壊れた doc は null で届く (userManagement.toUserProfile)。「-」で出す
+                                    const createdAt = user.createdAt
+                                        ? (user.createdAt instanceof Date
+                                            ? user.createdAt
+                                            : user.createdAt.toDate())
+                                        : null;
                                     const lastLoginAt = user.lastLoginAt
                                         ? (user.lastLoginAt instanceof Date
                                             ? user.lastLoginAt
@@ -120,7 +123,7 @@ export default function UsersPanel() {
                                             <td className="px-4 py-3 text-sm text-gray-600">{user.promptCount || 0}</td>
                                             <td className="px-4 py-3 text-sm text-gray-600">{user.documentCount || 0}</td>
                                             <td className="px-4 py-3 text-sm text-gray-600">
-                                                {createdAt.toLocaleDateString('ja-JP')}
+                                                {createdAt ? createdAt.toLocaleDateString('ja-JP') : '-'}
                                             </td>
                                             <td className="px-4 py-3 text-sm text-gray-600">
                                                 {lastLoginAt ? lastLoginAt.toLocaleDateString('ja-JP') : '-'}

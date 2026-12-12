@@ -62,6 +62,19 @@ const wholeSegment = (durationSec: number): SegmentStatus => ({
 
 const describe = (error: unknown): string => (error instanceof Error ? error.message : '不明なエラー');
 
+/**
+ * 失敗記録 (Firestore `clientErrors`) に載せてよい拡張子だけを返す。英数字 1〜10 文字の小文字。
+ * 🔴 ファイル名そのものは送らない。顧客名や案件名を含みがちで、`clientErrors` は管理者が横断して読む
+ *    記録だから (監査 M-6)。「最後のドット以降」が拡張子らしくない場合 (例: 「商談.山田様」) も
+ *    顧客の文字列かもしれないので空にする。
+ */
+export const safeFileExtension = (fileName: string): string => {
+    const dot = fileName.lastIndexOf('.');
+    if (dot < 0) return '';
+    const extension = fileName.slice(dot + 1).toLowerCase();
+    return /^[a-z0-9]{1,10}$/.test(extension) ? extension : '';
+};
+
 interface ConversionInput {
     file: FileWithPrompts;
     fileIndex: number;
@@ -178,11 +191,15 @@ export const convertVideoToAudioSegments = async (
             // 🔴 変換の失敗はブラウザ内で完結し、サーバにも Firestore にも痕跡が残らなかった
             //    （2026-09-22 の複数ファイル不具合は利用者の報告文しか手掛かりが無かった）。
             //    次に同じ報告が来たときに機構を特定できるだけの数字を残す。
+            // 🔴 context に入れてよいのは firestore.rules の clientErrors が許可するキーだけ
+            //    (extension / sizeBytes / bitrate / sampleRate / attempt / workerDead / execCount / generation)。
+            //    キーを足すときはルールも同時に直す。食い違うと記録が丸ごと拒否され、送信側は気づけない
+            //    (監査 M-6)。ファイル名は送らない (上の safeFileExtension)。
             reportHandledError({
                 source: 'audio_conversion',
                 message: `音声変換に失敗: ${describe(error)}`,
                 context: {
-                    fileName: file.file.name,
+                    extension: safeFileExtension(file.file.name),
                     sizeBytes: file.file.size,
                     bitrate,
                     sampleRate,
