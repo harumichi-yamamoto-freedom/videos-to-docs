@@ -705,3 +705,96 @@ describe('🔴 時刻の暴走は G8 だけが見つける (G1〜G7 は全部通
         expect(report.failedGates).not.toContain('G8');
     });
 });
+
+describe('🔴 回帰: 長尺 (240 分級) の注釈数で品質判定がスタックを溢れさせない', () => {
+    /**
+     * 240 分 (14,400 秒) の一括文字起こしを想定した合成チャンク。
+     * 単語タイムスタンプの注釈は 15 万本 (実測の 240 分 ≒ 12.6 万語より多い側)、
+     * 本文は 80 分級の合成商談 (2,800 ユニット) の 3 倍 = 8,400 ユニット。すべて合成で、実データは含まない。
+     *
+     * 🔴 旧実装は注釈の end_offset を `Math.max(...配列)` に渡していた。スプレッドは 1 本を引数 1 個として
+     * 積むので、この本数では `RangeError: Maximum call stack size exceeded` になり確定処理が必ず失敗した
+     * (Node 20 / workerd で実測)。ここは「本数に依存せず判定が返る」ことの証人。
+     */
+    const LONG_AUDIO_SEC = 240 * 60;
+    const LONG_ANNOTATION_COUNT = 150_000;
+    const longText = buildNormalLongSalesTalk(8400);
+    const longAnnotations = makeAnnotations(LONG_AUDIO_SEC, 1.0, ['spk:0', 'spk:1'], LONG_ANNOTATION_COUNT);
+    const longChunk = (overrides: Partial<ChunkResult> = {}): ChunkResult =>
+        makeChunk(longText, {
+            audioSec: LONG_AUDIO_SEC,
+            speechSec: LONG_AUDIO_SEC,
+            speechIntervals: [[0, LONG_AUDIO_SEC]],
+            annotations: longAnnotations,
+            ...overrides,
+        });
+
+    it('注釈 15 万本の正常な長尺は RangeError を出さず、全ゲートを通過する', () => {
+        const chunk = longChunk();
+        expect(chunk.annotations).toHaveLength(LONG_ANNOTATION_COUNT);
+
+        let report: ReturnType<typeof evaluateChunkQuality> | undefined;
+        expect(() => {
+            report = evaluateChunkQuality(chunk, { diarizationEnabled: true, timestampsEnabled: true });
+        }).not.toThrow();
+
+        // 期待値はスプレッドを使わずに畳んで別に求める (検査対象と同じ書き方をしない)
+        const expectedLastEndSec = chunk.annotations.reduce(
+            (max, annotation) => (annotation.endOffsetSec > max ? annotation.endOffsetSec : max),
+            -Infinity,
+        );
+        expect(report?.metrics.lastAnnotationEndSec).toBe(expectedLastEndSec);
+        expect(report?.metrics.lastAnnotationEndSec).toBeCloseTo(LONG_AUDIO_SEC, 3);
+        expect(report?.metrics.coverageRatio).toBeCloseTo(1, 6);
+        expect(report?.metrics.outOfRangeAnnotationCount).toBe(0);
+        expect(report?.metrics.speakerCount).toBe(2);
+        expect(report?.metrics.unitCount).toBe(8400);
+        expect(report?.failedGates).toEqual([]);
+        expect(report?.warnedGates).toEqual([]);
+        expect(report?.passed).toBe(true);
+    });
+
+    it('最大値が並びの途中にあっても拾う — 15 万本中 1 本だけの時刻暴走は G8 の警告 (隔離) になる', () => {
+        // 実測された暴走と同じ値 (70,709.9 秒) を、末尾ではなく並びの中ほどに 1 本だけ置く
+        const runawayEndSec = 70709.9;
+        const annotations = longAnnotations.map((annotation, index) =>
+            index === 70_000 ? { ...annotation, endOffsetSec: runawayEndSec } : annotation,
+        );
+        const report = evaluateChunkQuality(longChunk({ annotations }), {
+            diarizationEnabled: true, timestampsEnabled: true,
+        });
+
+        expect(report.metrics.lastAnnotationEndSec).toBe(runawayEndSec);
+        expect(report.metrics.coverageRatio).toBeCloseTo(runawayEndSec / LONG_AUDIO_SEC, 9);
+        expect(report.metrics.outOfRangeAnnotationCount).toBe(1);
+        expect(report.metrics.outOfRangeAnnotationRatio).toBeCloseTo(1 / LONG_ANNOTATION_COUNT, 12);
+        expect(report.failedGates).toEqual([]);
+        expect(report.warnedGates).toEqual(['G8']);
+        expect(report.passed).toBe(true);
+    });
+
+    it('注釈が 0 本・1 本・順不同のときの最終注釈時刻は従来どおり', () => {
+        const at = (ends: number[]) =>
+            evaluateChunkQuality(
+                makeChunk(NORMAL_LONG_TRANSCRIPT, {
+                    annotations: ends.map((endOffsetSec, index) => ({
+                        text: `語${index}`,
+                        startOffsetSec: 0,
+                        endOffsetSec,
+                        speaker: 'spk:0',
+                    })),
+                }),
+            ).metrics;
+
+        // 0 本: null (0 でも -Infinity でもない)。カバレッジも null
+        expect(at([]).lastAnnotationEndSec).toBeNull();
+        expect(at([]).coverageRatio).toBeNull();
+        // 1 本: その値そのもの
+        expect(at([12.5]).lastAnnotationEndSec).toBe(12.5);
+        expect(at([12.5]).coverageRatio).toBeCloseTo(12.5 / 600, 12);
+        // 順不同: 末尾ではなく最大値
+        expect(at([3, 590.5, 7, 120]).lastAnnotationEndSec).toBe(590.5);
+        // 全部が負でも 0 に丸めない (Math.max と同じ値)
+        expect(at([-5, -2]).lastAnnotationEndSec).toBe(-2);
+    });
+});

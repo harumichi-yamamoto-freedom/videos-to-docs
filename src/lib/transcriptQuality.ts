@@ -452,7 +452,16 @@ export const measureChunk = (
     const uniqueUnitCount = new Set(units).size;
     const minWindowUniqueUnitRatio = minSlidingWindowUniqueUnitRatio(units, windowSize, windowStep);
     const endOffsets = chunk.annotations.map((annotation) => annotation.endOffsetSec);
-    const lastAnnotationEndSec = endOffsets.length > 0 ? Math.max(...endOffsets) : null;
+    // 🔴 `Math.max(...endOffsets)` にしない。スプレッドは注釈 1 本を引数 1 個として積むので、
+    //    長尺 (240 分・約 12.6 万語) の注釈数で `RangeError: Maximum call stack size exceeded` になり、
+    //    確定処理が必ず失敗する (Node 20 / workerd で実測)。2 引数の Math.max を順に畳めば、
+    //    NaN の伝播や ±0 の扱いを含めて可変長引数の Math.max と同じ値になり、本数に依存しない。
+    let lastAnnotationEndSec: number | null = null;
+    if (endOffsets.length > 0) {
+        let maxEndSec = -Infinity;
+        for (const end of endOffsets) maxEndSec = Math.max(maxEndSec, end);
+        lastAnnotationEndSec = maxEndSec;
+    }
     const outOfRangeCeiling = chunk.audioSec * (options.maxCoverageRatio ?? MAX_COVERAGE_RATIO);
     const outOfRange =
         chunk.audioSec > 0 ? endOffsets.filter((end) => end > outOfRangeCeiling).length : 0;
