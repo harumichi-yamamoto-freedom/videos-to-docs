@@ -7,7 +7,10 @@ import {
     getGeminiModelLabel,
     getGeminiPricingLabelShort,
     hasIntroductoryPricing,
+    isAllowedGeminiModel,
+    isPricierThanDefaultGeminiModel,
     resolveGeminiModel,
+    resolveGeminiModelForGuest,
 } from './geminiModels';
 
 vi.mock('@/constants/geminiModels', async () => import('./geminiModels'));
@@ -223,6 +226,113 @@ describe('geminiModels', () => {
             expect(resolveGeminiModel('gemini-3.1-pro-preview')).toBe('gemini-3.1-pro-preview');
             expect(resolveGeminiModel('gemini-4-hydrogen')).toBe('gemini-4-hydrogen');
         });
+    });
+});
+
+describe('isAllowedGeminiModel (監査 H-4: /api/generate が受け付けるモデル指定)', () => {
+    it.each([
+        ['undefined', undefined],
+        ['null', null],
+        ['空文字', ''],
+        ['空白のみ', ' \t\n'],
+        ['センチネル', 'default'],
+        ['前後に空白のあるセンチネル', ' default '],
+    ])('未指定・既定は受け付ける: %s', (_name, model) => {
+        expect(isAllowedGeminiModel(model)).toBe(true);
+    });
+
+    it('現行の選択肢は全て受け付ける', () => {
+        for (const option of GEMINI_MODEL_OPTIONS) {
+            expect(isAllowedGeminiModel(option.value), option.value).toBe(true);
+        }
+    });
+
+    // 🔴 このアプリが過去に選択肢へ出した ID の全て (git 履歴の GEMINI_MODEL_OPTIONS から)。
+    //    既存プロンプトに保存されていても変換できるよう、受け付けて現行モデルへ読み替える。
+    const everOfferedButRetired = [
+        'gemini-4-argon',
+        'gemini-3.7-flash',
+        'gemini-3.5-flash',
+        'gemini-3-pro-preview',
+        'gemini-2.5-pro',
+        'gemini-2.5-flash',
+        'gemini-2.0-flash-lite',
+        'gemini-1.5-pro',
+        'gemini-1.5-flash',
+    ];
+    it.each(everOfferedButRetired)('過去に選択肢だった旧 ID は受け付け、現行の選択肢へ読み替える: %s', (model) => {
+        expect(isAllowedGeminiModel(model)).toBe(true);
+        const resolved = resolveGeminiModel(model);
+        expect(GEMINI_MODEL_OPTIONS.some(option => option.value === resolved), `${model} → ${resolved}`).toBe(true);
+        // 履歴・PDF の表示名も生の ID のままにしない
+        expect(getGeminiModelLabel(model)).not.toBe(model);
+    });
+
+    it.each([
+        ['選択肢に無い実在しそうな ID', 'gemini-4-carbon-ultra'],
+        ['他社のモデル', 'gpt-6'],
+        ['チューニング済みモデルのパス', 'tunedModels/my-model'],
+        ['パス形式', 'models/gemini-4-carbon'],
+        ['前後に空白のある既知の ID', ' gemini-4-hydrogen '],
+        ['大文字小文字違い', 'Gemini-4-Hydrogen'],
+        ['末尾に改行', 'gemini-4-hydrogen\n'],
+        ['Object.prototype のキー', 'constructor'],
+        ['__proto__', '__proto__'],
+    ])('選択肢に無い ID は拒否する: %s', (_name, model) => {
+        expect(isAllowedGeminiModel(model)).toBe(false);
+    });
+
+    it.each([
+        ['数値', 4],
+        ['真偽値', true],
+        ['配列', ['gemini-4-hydrogen']],
+        ['オブジェクト', { toString: () => 'gemini-4-hydrogen' }],
+    ])('文字列以外は拒否する: %s', (_name, model) => {
+        expect(isAllowedGeminiModel(model)).toBe(false);
+    });
+});
+
+describe('未ログインの要求で使うモデル (監査 H-4: 未認証の経路から高額モデルを呼ばせない)', () => {
+    it('既定モデルより単価が高い現行モデルは、既定モデルへ下げる', () => {
+        for (const model of ['gemini-4-neon', 'gemini-4-carbon', 'gemini-3.1-pro-preview']) {
+            expect(isPricierThanDefaultGeminiModel(model), model).toBe(true);
+            expect(resolveGeminiModelForGuest(model)).toEqual({ model: DEFAULT_GEMINI_MODEL, downgraded: true });
+        }
+    });
+
+    it('既定モデル以下の単価のモデルは指定どおり (安いモデルを選んだ利用者を高い既定へ引き上げない)', () => {
+        for (const model of ['gemini-4-hydrogen', 'gemini-3.8-flash', 'gemini-3.5-flash-lite', 'gemini-2.5-flash-lite']) {
+            expect(isPricierThanDefaultGeminiModel(model), model).toBe(false);
+            expect(resolveGeminiModelForGuest(model)).toEqual({ model, downgraded: false });
+        }
+    });
+
+    it('未指定・既定は既定モデル', () => {
+        for (const model of [undefined, null, '', 'default']) {
+            expect(resolveGeminiModelForGuest(model)).toEqual({ model: DEFAULT_GEMINI_MODEL, downgraded: false });
+        }
+    });
+
+    it('旧 ID は読み替え先で判定する (高額な後継へ読み替わるものは既定へ下げる)', () => {
+        expect(resolveGeminiModelForGuest('gemini-4-argon')).toEqual({ model: DEFAULT_GEMINI_MODEL, downgraded: true });
+        expect(resolveGeminiModelForGuest('gemini-3-pro-preview')).toEqual({ model: DEFAULT_GEMINI_MODEL, downgraded: true });
+        expect(resolveGeminiModelForGuest('gemini-2.5-flash')).toEqual({ model: 'gemini-3.5-flash-lite', downgraded: false });
+    });
+
+    it('単価が分からないモデルは高いものとして扱う (安全側)', () => {
+        expect(isPricierThanDefaultGeminiModel('future-gemini-model')).toBe(true);
+        expect(resolveGeminiModelForGuest('future-gemini-model')).toEqual({ model: DEFAULT_GEMINI_MODEL, downgraded: true });
+    });
+
+    it('全ての現行モデルについて、未ログインで使うモデルの単価は既定モデルを超えない', () => {
+        const priceOf = (model: string) => GEMINI_MODEL_OPTIONS.find(option => option.value === model)!.pricing!;
+        const base = priceOf(DEFAULT_GEMINI_MODEL);
+        for (const option of GEMINI_MODEL_OPTIONS) {
+            const used = priceOf(resolveGeminiModelForGuest(option.value).model);
+            expect(used.inputPerMTok, option.value).toBeLessThanOrEqual(base.inputPerMTok);
+            expect(used.outputPerMTok, option.value).toBeLessThanOrEqual(base.outputPerMTok);
+            expect(used.longContext, option.value).toBeUndefined();
+        }
     });
 });
 

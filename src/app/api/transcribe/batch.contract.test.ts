@@ -107,6 +107,12 @@ import {
 } from '@/server/geminiBatchTranscribe';
 import { openMediaReadStream, statMedia } from '@/server/mediaSource';
 import { enforceRateLimit } from '@/server/rateLimit';
+import {
+    resetStatusThrottleForTests,
+    STATUS_OBSERVATION_FRESH_MS,
+    STATUS_THROTTLE_MAX_PER_WINDOW,
+    STATUS_THROTTLE_WINDOW_MS,
+} from '@/server/statusThrottle';
 import { GenerateApiError } from '@/server/errors';
 import { attachJobToDocument, createProcessingDocument, writeProcessingProgress } from '@/server/transcriptionDocument';
 import {
@@ -202,6 +208,7 @@ const runningJob: TranscriptionJob = {
 
 beforeEach(() => {
     vi.clearAllMocks();
+    resetStatusThrottleForTests();
     vi.spyOn(Date, 'now').mockReturnValue(syntheticNowMs);
     vi.mocked(resolveRequestSubject).mockResolvedValue(guest);
     vi.mocked(getGeminiApiKey).mockReturnValue('synthetic-gemini-key');
@@ -643,5 +650,111 @@ describe('POST /api/transcribe/status（ポーリング・品質ゲート・確�
         expect(body.status).toBe('failed');
         expect(body.error).toContain(`${MAX_IMPORT_FAILURES} 回失敗`);
         expect(cleanupGeminiResources).toHaveBeenCalledTimes(1);
+    });
+});
+
+describe('POST /api/transcribe/status: 連打への最小限の防御 (監査 M-10)', () => {
+    const inProgress = { status: 'in_progress' as const, errorCodes: [], raw: { status: 'in_progress' } };
+    /** 直前の確認で Gemini が in_progress だったジョブ（確定権は解放済み = running） */
+    const observedJob = (checkedAgoMs: number): TranscriptionJob => ({
+        ...runningJob, upstreamStatus: 'in_progress', statusCheckedAtMs: syntheticNowMs - checkedAgoMs,
+    });
+
+    beforeEach(() => {
+        vi.mocked(claimJobForFinalize).mockResolvedValue({ ...runningJob, status: 'finalizing' });
+        vi.mocked(getGeminiInteraction).mockResolvedValue(inProgress);
+    });
+
+    it('直近 (5 秒以内) に Gemini を確認済みなら、保存済みの観測を返す。確定権も Gemini も触らない', async () => {
+        vi.mocked(getTranscriptionJob).mockResolvedValue(observedJob(STATUS_OBSERVATION_FRESH_MS - 1));
+        for (let i = 0; i < 20; i += 1) {
+            const res = await statusPOST(req({ jobId: 'job-1' }));
+            expect(res.status).toBe(200);
+            expect(await res.json()).toEqual({
+                status: 'running', docId: 'doc-1', stage: 'transcribing',
+                createdAtMs: syntheticCreatedAtMs, audioSec: 600, serverNowMs: syntheticNowMs,
+                // 🔴 観測の時刻は「本当に Gemini を確認した時刻」のまま (連打で新しく見せない)
+                statusCheckedAtMs: syntheticNowMs - (STATUS_OBSERVATION_FRESH_MS - 1),
+                azureStatusCheckedAtMs: syntheticNowMs - (STATUS_OBSERVATION_FRESH_MS - 1),
+            });
+        }
+        expect(claimJobForFinalize).not.toHaveBeenCalled();
+        expect(getGeminiInteraction).not.toHaveBeenCalled();
+        expect(recordUpstreamObservation).not.toHaveBeenCalled();
+        expect(updateTranscriptionJob).not.toHaveBeenCalled();
+        expect(writeProcessingProgress).not.toHaveBeenCalled();
+    });
+
+    it('🔴 5 秒経てば必ず Gemini を確認する (観測が古いまま返り続けない)', async () => {
+        vi.mocked(getTranscriptionJob).mockResolvedValue(observedJob(STATUS_OBSERVATION_FRESH_MS));
+        const res = await statusPOST(req({ jobId: 'job-1' }));
+        expect(res.status).toBe(200);
+        expect(claimJobForFinalize).toHaveBeenCalledExactlyOnceWith('job-1');
+        expect(getGeminiInteraction).toHaveBeenCalledTimes(1);
+        expect(recordUpstreamObservation).toHaveBeenCalledExactlyOnceWith('job-1', 'in_progress');
+    });
+
+    it('🔴 正規のクライアントの確認間隔 (15 秒) では、毎回 Gemini を確認する', async () => {
+        vi.mocked(getTranscriptionJob).mockResolvedValue(observedJob(15_000));
+        const res = await statusPOST(req({ jobId: 'job-1' }));
+        expect(res.status).toBe(200);
+        expect(getGeminiInteraction).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+        ['まだ一度も確認していない (観測なし)', { ...runningJob }],
+        ['観測の時刻が未来 (時計のずれ)', { ...runningJob, upstreamStatus: 'in_progress' as const, statusCheckedAtMs: syntheticNowMs + 1 }],
+        ['completed を観測済み (取り込みの再試行中)', { ...runningJob, upstreamStatus: 'completed' as const, statusCheckedAtMs: syntheticNowMs - 1 }],
+    ])('観測を再利用しない: %s', async (_label, job) => {
+        vi.mocked(getTranscriptionJob).mockResolvedValue(job);
+        await statusPOST(req({ jobId: 'job-1' }));
+        expect(claimJobForFinalize).toHaveBeenCalledExactlyOnceWith('job-1');
+        expect(getGeminiInteraction).toHaveBeenCalledTimes(1);
+    });
+
+    it('🔴 完了は遅らせない: in_progress を確認した直後でも、5 秒後の確認で completed を取り込む', async () => {
+        vi.mocked(getTranscriptionJob).mockResolvedValue(observedJob(STATUS_OBSERVATION_FRESH_MS));
+        vi.mocked(getGeminiInteraction).mockResolvedValueOnce({
+            status: 'completed', errorCodes: [], raw: sampleCompletedInteractionRaw(),
+        });
+        const res = await statusPOST(req({ jobId: 'job-1' }));
+        expect((await res.json()).status).toBe('succeeded');
+        expect(documentDb.data?.status).toBe('completed');
+    });
+
+    it('429: 1 分の上限を超えた連打は Firestore に触らず拒否し、Retry-After を返す。次の窓で再開する', async () => {
+        vi.mocked(getTranscriptionJob).mockResolvedValue(observedJob(1_000));
+        for (let i = 0; i < STATUS_THROTTLE_MAX_PER_WINDOW; i += 1) {
+            expect((await statusPOST(req({ jobId: 'job-1' }))).status).toBe(200);
+        }
+        vi.mocked(getTranscriptionJob).mockClear();
+        vi.mocked(Date.now).mockReturnValue(syntheticNowMs + 20_000);
+        const res = await statusPOST(req({ jobId: 'job-1' }));
+        expect(res.status).toBe(429);
+        const body = await res.json();
+        expect(body).toMatchObject({ error: 'rate_limited', retryAfterSec: 40 });
+        expect(res.headers.get('retry-after')).toBe('40');
+        expect(getTranscriptionJob).not.toHaveBeenCalled();
+
+        // ログイン利用者は別の鍵 (同じ送信元 IP でも巻き込まれない)
+        vi.mocked(resolveRequestSubject).mockResolvedValueOnce({ kind: 'user', uid: 'uid-1' });
+        vi.mocked(getTranscriptionJob).mockResolvedValueOnce({ ...runningJob, ownerId: 'uid-1', ownerType: 'user', status: 'succeeded' });
+        expect((await statusPOST(req({ jobId: 'job-1' }))).status).toBe(200);
+
+        // 窓が開けば再開する
+        vi.mocked(Date.now).mockReturnValue(syntheticNowMs + STATUS_THROTTLE_WINDOW_MS);
+        vi.mocked(getTranscriptionJob).mockResolvedValue({ ...runningJob, status: 'succeeded' });
+        expect((await statusPOST(req({ jobId: 'job-1' }))).status).toBe(200);
+    });
+
+    it('🔴 正規の利用は上限に届かない: 同じ送信元から 100 ジョブを 15 秒ごとに 10 分確認しても 429 にならない', async () => {
+        vi.mocked(getTranscriptionJob).mockResolvedValue({ ...runningJob, status: 'succeeded' });
+        for (let tick = 0; tick < 40; tick += 1) {
+            vi.mocked(Date.now).mockReturnValue(syntheticNowMs + tick * 15_000);
+            for (let jobIndex = 0; jobIndex < 100; jobIndex += 1) {
+                const res = await statusPOST(req({ jobId: `job-${jobIndex}` }));
+                expect(res.status).toBe(200);
+            }
+        }
     });
 });

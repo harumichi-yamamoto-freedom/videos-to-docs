@@ -34,6 +34,9 @@ vi.mock('./firebaseAdmin', () => ({
 
 import {
     DEFAULT_DOCUMENTS_PER_HOUR,
+    DEFAULT_GUEST_TOTAL_PER_DAY,
+    DEFAULT_GUEST_TOTAL_PER_HOUR,
+    GUEST_TOTAL_DAY_WINDOW_MS,
     RATE_LIMIT_WINDOW_MS,
     clientIpFromHeaders,
     coerceDocumentsPerHour,
@@ -42,7 +45,11 @@ import {
     enforceRateLimit,
     rateLimitSubjectFor,
     readDocumentsPerHour,
+    readRateLimitSettings,
 } from './rateLimit';
+
+const GUEST_TOTAL_KEY = 'rateLimits/guest-total';
+const guestKeys = () => [...doubles.rateDocs.keys()].filter(k => k !== GUEST_TOTAL_KEY);
 
 beforeEach(() => {
     doubles.configData = undefined;
@@ -144,11 +151,139 @@ describe('consumeRateLimit / enforceRateLimit (transaction)', () => {
         await enforceRateLimit({ kind: 'guest' }, '1.1.1.1');
         await expect(enforceRateLimit({ kind: 'guest' }, '1.1.1.1')).rejects.toMatchObject({ code: 'rate_limited' });
         await expect(enforceRateLimit({ kind: 'guest' }, '1.1.1.2')).resolves.toMatchObject({ allowed: true });
-        expect([...doubles.rateDocs.keys()].every(k => k.startsWith('rateLimits/guest:'))).toBe(true);
+        // IP ごとの doc が 2 つ + 未ログイン全体の doc が 1 つ
+        expect(guestKeys()).toHaveLength(2);
+        expect(guestKeys().every(k => /^rateLimits\/guest:[0-9a-f]{16}$/.test(k))).toBe(true);
+        expect(doubles.rateDocs.has(GUEST_TOTAL_KEY)).toBe(true);
     });
 
     it('壊れた doc は新しい窓として扱う', async () => {
         doubles.rateDocs.set('rateLimits/uid-1', { count: 'many' });
         await expect(consumeRateLimit('uid-1', { limit: 1 })).resolves.toMatchObject({ allowed: true, count: 1 });
+    });
+});
+
+describe('readRateLimitSettings (未ログイン全体の上限)', () => {
+    it('未設定は既定値を黙って使う (設定しないのが通常なので warn しない)', async () => {
+        doubles.configData = { rateLimit: { documentsPerHour: 7 } };
+        await expect(readRateLimitSettings()).resolves.toEqual({
+            documentsPerHour: 7,
+            guestTotalPerHour: DEFAULT_GUEST_TOTAL_PER_HOUR,
+            guestTotalPerDay: DEFAULT_GUEST_TOTAL_PER_DAY,
+        });
+        expect(doubles.logger.warn).not.toHaveBeenCalled();
+    });
+    it('設定値を読む。0 は「未ログインの利用を止める」として尊重', async () => {
+        doubles.configData = { rateLimit: { documentsPerHour: 7, guestTotalPerHour: 30, guestTotalPerDay: 0 } };
+        await expect(readRateLimitSettings()).resolves.toEqual({ documentsPerHour: 7, guestTotalPerHour: 30, guestTotalPerDay: 0 });
+        expect(doubles.logger.warn).not.toHaveBeenCalled();
+    });
+    it('不正値は既定値 + warn', async () => {
+        doubles.configData = { rateLimit: { documentsPerHour: 7, guestTotalPerHour: '30', guestTotalPerDay: -5 } };
+        await expect(readRateLimitSettings()).resolves.toEqual({
+            documentsPerHour: 7,
+            guestTotalPerHour: DEFAULT_GUEST_TOTAL_PER_HOUR,
+            guestTotalPerDay: DEFAULT_GUEST_TOTAL_PER_DAY,
+        });
+        expect(doubles.logger.warn).toHaveBeenCalledTimes(2);
+    });
+    it('未設定のとき、1 主体の上限を上げると全体の枠も広がる (1 つの送信元だけで全体を使い切れない)', async () => {
+        doubles.configData = { rateLimit: { documentsPerHour: 500 } };
+        await expect(readRateLimitSettings()).resolves.toEqual({ documentsPerHour: 500, guestTotalPerHour: 2000, guestTotalPerDay: 10000 });
+        // 明示した値はそのまま (自動で広げない)
+        doubles.configData = { rateLimit: { documentsPerHour: 500, guestTotalPerHour: 300 } };
+        await expect(readRateLimitSettings()).resolves.toEqual({ documentsPerHour: 500, guestTotalPerHour: 300, guestTotalPerDay: 1500 });
+        doubles.configData = { rateLimit: { documentsPerHour: 500, guestTotalPerHour: 300, guestTotalPerDay: 400 } };
+        await expect(readRateLimitSettings()).resolves.toEqual({ documentsPerHour: 500, guestTotalPerHour: 300, guestTotalPerDay: 400 });
+        expect(doubles.logger.warn).not.toHaveBeenCalled();
+    });
+    it('読取失敗は 3 つとも既定値', async () => {
+        doubles.configThrows = true;
+        await expect(readRateLimitSettings()).resolves.toEqual({
+            documentsPerHour: DEFAULT_DOCUMENTS_PER_HOUR,
+            guestTotalPerHour: DEFAULT_GUEST_TOTAL_PER_HOUR,
+            guestTotalPerDay: DEFAULT_GUEST_TOTAL_PER_DAY,
+        });
+    });
+    it('既定値: IP ごとの枠 (50) より全体の枠の方が大きい (1 人の正規利用で全体が止まらない)', () => {
+        expect(DEFAULT_GUEST_TOTAL_PER_HOUR).toBeGreaterThan(DEFAULT_DOCUMENTS_PER_HOUR);
+        expect(DEFAULT_GUEST_TOTAL_PER_DAY).toBeGreaterThan(DEFAULT_GUEST_TOTAL_PER_HOUR);
+    });
+});
+
+describe('未ログイン全体の上限 (監査 H-4: IP を替えても課金を際限なく発生させられない)', () => {
+    const T0 = 1_700_000_000_000;
+    const guest = { kind: 'guest' } as const;
+
+    it('IP を替えても、全体の 1 時間の上限で止まる', async () => {
+        doubles.configData = { rateLimit: { documentsPerHour: 50, guestTotalPerHour: 3, guestTotalPerDay: 100 } };
+        for (let i = 0; i < 3; i++) {
+            await expect(enforceRateLimit(guest, `198.51.100.${i}`, { nowMs: T0 + i })).resolves.toMatchObject({ allowed: true, count: 1 });
+        }
+        const rejected = await enforceRateLimit(guest, '198.51.100.99', { nowMs: T0 + 10 * 60 * 1000 }).catch(e => e);
+        expect(rejected).toMatchObject({ code: 'rate_limited', status: 429, retryAfterSec: 50 * 60 });
+        // 本人の使いすぎではないので、次の手 (ログイン) を伝える。待ち時間は書かない
+        expect(rejected.message).toContain('ログイン');
+        expect(rejected.message).not.toMatch(/[0-9０-９]/);
+        // 拒否された要求は IP ごとの枠も全体の枠も進めない
+        expect(guestKeys()).toHaveLength(3);
+        expect(doubles.rateDocs.get(GUEST_TOTAL_KEY)).toMatchObject({
+            hour: { windowStartMs: T0, count: 3 },
+            day: { windowStartMs: T0, count: 3 },
+            hourLimit: 3,
+            dayLimit: 100,
+        });
+        expect(doubles.logger.warn).toHaveBeenCalledWith('未ログイン全体の上限を超過', expect.objectContaining({ scope: 'guest_total' }));
+    });
+
+    it('1 時間の窓が開いても、1 日の上限は残る', async () => {
+        doubles.configData = { rateLimit: { documentsPerHour: 50, guestTotalPerHour: 2, guestTotalPerDay: 3 } };
+        await enforceRateLimit(guest, '198.51.100.1', { nowMs: T0 });
+        await enforceRateLimit(guest, '198.51.100.2', { nowMs: T0 + 1 });
+        // 1 時間後: 時間の窓は新しくなるが、1 日の窓は 2 件のまま
+        await expect(enforceRateLimit(guest, '198.51.100.3', { nowMs: T0 + RATE_LIMIT_WINDOW_MS })).resolves.toMatchObject({ allowed: true });
+        expect(doubles.rateDocs.get(GUEST_TOTAL_KEY)).toMatchObject({
+            hour: { windowStartMs: T0 + RATE_LIMIT_WINDOW_MS, count: 1 },
+            day: { windowStartMs: T0, count: 3 },
+        });
+        const rejected = await enforceRateLimit(guest, '198.51.100.4', { nowMs: T0 + 2 * RATE_LIMIT_WINDOW_MS }).catch(e => e);
+        expect(rejected).toMatchObject({ code: 'rate_limited', retryAfterSec: 22 * 60 * 60 });
+        // 丸 1 日経てば新しい窓
+        await expect(enforceRateLimit(guest, '198.51.100.4', { nowMs: T0 + GUEST_TOTAL_DAY_WINDOW_MS })).resolves.toMatchObject({ allowed: true });
+    });
+
+    it('IP ごとの枠で拒否された要求は、全体の枠を消費しない (1 つの送信元が全ゲストを止められない)', async () => {
+        doubles.configData = { rateLimit: { documentsPerHour: 1, guestTotalPerHour: 3, guestTotalPerDay: 100 } };
+        await enforceRateLimit(guest, '198.51.100.1', { nowMs: T0 });
+        for (let i = 0; i < 20; i++) {
+            const rejected = await enforceRateLimit(guest, '198.51.100.1', { nowMs: T0 + 1 + i }).catch(e => e);
+            expect(rejected).toMatchObject({ code: 'rate_limited' });
+            // 本人の枠で止まったときは従来の文言
+            expect(rejected.message).toBe('時間あたりの上限に達しました。しばらく待ってから再度お試しください。');
+        }
+        expect(doubles.rateDocs.get(GUEST_TOTAL_KEY)).toMatchObject({ hour: { count: 1 }, day: { count: 1 } });
+        await expect(enforceRateLimit(guest, '198.51.100.2', { nowMs: T0 + 100 })).resolves.toMatchObject({ allowed: true });
+    });
+
+    it('ログイン利用者は未ログイン全体の上限の対象外', async () => {
+        doubles.configData = { rateLimit: { documentsPerHour: 50, guestTotalPerHour: 0, guestTotalPerDay: 0 } };
+        await expect(enforceRateLimit(guest, '198.51.100.1', { nowMs: T0 })).rejects.toMatchObject({ code: 'rate_limited' });
+        await expect(enforceRateLimit({ kind: 'user', uid: 'uid-1' }, '198.51.100.1', { nowMs: T0 })).resolves.toMatchObject({ allowed: true, count: 1 });
+        expect([...doubles.rateDocs.keys()]).toEqual(['rateLimits/uid-1']);
+    });
+
+    it('全体の doc が壊れていても新しい窓として扱う', async () => {
+        doubles.configData = { rateLimit: { documentsPerHour: 50, guestTotalPerHour: 5, guestTotalPerDay: 5 } };
+        doubles.rateDocs.set(GUEST_TOTAL_KEY, { hour: 'broken', day: { windowStartMs: 'x', count: -1 } });
+        await expect(enforceRateLimit(guest, '198.51.100.1', { nowMs: T0 })).resolves.toMatchObject({ allowed: true });
+        expect(doubles.rateDocs.get(GUEST_TOTAL_KEY)).toMatchObject({ hour: { windowStartMs: T0, count: 1 }, day: { windowStartMs: T0, count: 1 } });
+    });
+
+    it('既定値のままでも、1 つの IP の正規利用 (既定 50 件/時) は全体の枠に阻まれない', async () => {
+        for (let i = 0; i < DEFAULT_DOCUMENTS_PER_HOUR; i++) {
+            await expect(enforceRateLimit(guest, '198.51.100.1', { nowMs: T0 + i })).resolves.toMatchObject({ allowed: true });
+        }
+        await expect(enforceRateLimit(guest, '198.51.100.1', { nowMs: T0 + 100 })).rejects.toMatchObject({ code: 'rate_limited' });
+        await expect(enforceRateLimit(guest, '198.51.100.2', { nowMs: T0 + 101 })).resolves.toMatchObject({ allowed: true });
     });
 });

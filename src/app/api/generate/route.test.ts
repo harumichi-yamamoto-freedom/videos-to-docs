@@ -69,6 +69,7 @@ vi.mock('@google/genai', () => ({
 }));
 
 import { GET, POST, validateRequestBody } from './route';
+import { GUEST_MAX_PROMPT_CONTENT_CHARS } from '@/server/guestGeneratePolicy';
 import { resetAdminAppForTests } from '@/server/firebaseAdmin';
 
 const BYTES_OVER_BUDGET = Math.floor((INLINE_REQUEST_BUDGET_BYTES * 3) / 4) + 4;
@@ -136,10 +137,11 @@ describe('POST 200', () => {
         });
         expect(typeof json.elapsedMs).toBe('number');
         expect(doubles.verifyIdToken).not.toHaveBeenCalled();
-        // 上限カウントが GUEST subject に 1 件
-        const keys = [...doubles.rateDocs.keys()];
+        // 上限カウントが GUEST subject (IP ごと) に 1 件 + 未ログイン全体の枠に 1 件
+        const keys = [...doubles.rateDocs.keys()].filter(k => k !== 'rateLimits/guest-total');
         expect(keys).toHaveLength(1);
         expect(keys[0]).toMatch(/^rateLimits\/guest:[0-9a-f]{16}$/);
+        expect(doubles.rateDocs.get('rateLimits/guest-total')).toMatchObject({ hour: { count: 1 }, day: { count: 1 } });
         // 計器: JSON 1 行
         const line = consoleLog.mock.calls.map(c => String(c[0])).find(s => s.includes('generate.success'));
         expect(line).toBeDefined();
@@ -152,6 +154,8 @@ describe('POST 200', () => {
         expect(res.status).toBe(200);
         expect(doubles.verifyIdToken).toHaveBeenCalledWith('good');
         expect(doubles.rateDocs.has('rateLimits/uid-1')).toBe(true);
+        // ログイン利用者は未ログイン全体の枠を使わない
+        expect(doubles.rateDocs.has('rateLimits/guest-total')).toBe(false);
         expect(doubles.generateContent.mock.calls[0][0].contents[0].parts[1].inlineData.data)
             .toBe(Buffer.from('my-audio').toString('base64'));
     });
@@ -354,9 +358,190 @@ describe('POST エラー分岐', () => {
     });
 });
 
+describe('モデルの許可リスト (監査 H-4)', () => {
+    const asUser = { authorization: 'Bearer good' };
+    const userBody = (prompt: Partial<GenerateRequestBody['prompt']> | Record<string, unknown>) => ({
+        ...baseBody(), storagePath: 'audio/uid-1/mine.mp3', prompt: { ...baseBody().prompt, ...prompt },
+    });
+    const usedModel = () => doubles.generateContent.mock.calls[0][0].model;
+
+    beforeEach(() => {
+        doubles.verifyIdToken.mockResolvedValue({ uid: 'uid-1' });
+        doubles.configData = { rateLimit: { documentsPerHour: 50 } };
+    });
+
+    it.each([
+        ['選択肢に無い ID', 'gemini-4-carbon-ultra'],
+        ['他社のモデル', 'gpt-6'],
+        ['パス形式', 'models/gemini-4-carbon'],
+        ['チューニング済みモデル', 'tunedModels/costly'],
+        ['前後に空白', ' gemini-4-carbon '],
+        ['数値', 4],
+        ['オブジェクト', { id: 'gemini-4-carbon' }],
+    ])('400: %s は Gemini を呼ばずに拒否する (未ログイン・ログインとも)', async (_label, model) => {
+        for (const res of [
+            await post({ ...baseBody(), prompt: { ...baseBody().prompt, model } }),
+            await post(userBody({ model }), asUser),
+        ]) {
+            expect(res.status).toBe(400);
+            const json = await res.json();
+            expect(json.error).toBe('invalid_request');
+            // 次の手が分かる文言 (モデルを選び直す)
+            expect(json.message).toContain('モデルを選び直');
+        }
+        expect(doubles.generateContent).not.toHaveBeenCalled();
+        // 拒否した要求は上限カウントを消費しない
+        expect(doubles.rateDocs.size).toBe(0);
+    });
+
+    it('未指定 (キー無し・null・空文字) は既定モデル', async () => {
+        for (const model of [undefined, null, '']) {
+            doubles.generateContent.mockClear();
+            const res = await post(userBody({ model }), asUser);
+            expect(res.status).toBe(200);
+            expect((await res.json()).usedModel).toBe(DEFAULT_GEMINI_MODEL);
+            expect(usedModel()).toBe(DEFAULT_GEMINI_MODEL);
+        }
+    });
+
+    it('ログイン利用者: 現行の選択肢は指定どおり・思考 high もそのまま', async () => {
+        const res = await post(userBody({ model: 'gemini-4-carbon', thinkingLevel: 'high' }), asUser);
+        expect(res.status).toBe(200);
+        expect(await res.json()).toMatchObject({ usedModel: 'gemini-4-carbon', thinkingLevel: 'HIGH' });
+        expect(usedModel()).toBe('gemini-4-carbon');
+    });
+
+    it('ログイン利用者: 既存プロンプトに残った旧 ID は現行モデルへ読み替えて通す', async () => {
+        for (const [retired, replacement] of [
+            ['gemini-2.5-pro', 'gemini-3.8-flash'],
+            ['gemini-4-argon', 'gemini-4-carbon'],
+            ['gemini-1.5-flash', 'gemini-3.5-flash-lite'],
+        ]) {
+            doubles.generateContent.mockClear();
+            const res = await post(userBody({ model: retired }), asUser);
+            expect(res.status).toBe(200);
+            expect((await res.json()).usedModel).toBe(replacement);
+            expect(usedModel()).toBe(replacement);
+        }
+    });
+});
+
+describe('未ログインの上限 (監査 H-4: 未認証の経路から高額な要求を出せない)', () => {
+    const guestBody = (prompt: Partial<GenerateRequestBody['prompt']>) => ({
+        ...baseBody(), prompt: { ...baseBody().prompt, ...prompt },
+    });
+    const sent = () => doubles.generateContent.mock.calls[0][0];
+
+    beforeEach(() => {
+        // 同じ送信元から続けて投げるので、件数の上限はこの describe の関心事から外す
+        doubles.configData = { rateLimit: { documentsPerHour: 50 } };
+    });
+
+    it('既定モデルより高いモデルは既定モデルへ下げる (拒否はしない)', async () => {
+        for (const model of ['gemini-4-carbon', 'gemini-4-neon', 'gemini-3.1-pro-preview', 'gemini-4-argon']) {
+            doubles.generateContent.mockClear();
+            const res = await post(guestBody({ model }));
+            expect(res.status).toBe(200);
+            // 実際に使ったモデルを応答で返す (文書にはこの値が保存される)
+            expect((await res.json()).usedModel).toBe(DEFAULT_GEMINI_MODEL);
+            expect(sent().model).toBe(DEFAULT_GEMINI_MODEL);
+        }
+    });
+
+    it('既定モデル以下の単価のモデルは指定どおり', async () => {
+        for (const model of ['gemini-3.8-flash', 'gemini-3.5-flash-lite', 'gemini-2.5-flash-lite']) {
+            doubles.generateContent.mockClear();
+            const res = await post(guestBody({ model }));
+            expect(res.status).toBe(200);
+            expect((await res.json()).usedModel).toBe(model);
+            expect(sent().model).toBe(model);
+        }
+    });
+
+    it('思考 high は medium へ下げる。low・medium・default はそのまま', async () => {
+        const expected = { high: 'MEDIUM', medium: 'MEDIUM', default: 'MEDIUM', low: 'LOW' } as const;
+        for (const [thinkingLevel, used] of Object.entries(expected)) {
+            doubles.generateContent.mockClear();
+            const res = await post(guestBody({ thinkingLevel: thinkingLevel as GenerateRequestBody['prompt']['thinkingLevel'] }));
+            expect(res.status).toBe(200);
+            expect((await res.json()).thinkingLevel).toBe(used);
+            expect(sent().config.thinkingConfig.thinkingLevel).toBe(`SDK_${used}`);
+        }
+    });
+
+    it('下げたことを計器ログに残す (利用者の入力は入れない)', async () => {
+        await post(guestBody({ model: 'gemini-4-carbon', thinkingLevel: 'high', content: '秘密のプロンプト本文' }));
+        const line = consoleLog.mock.calls.map(c => String(c[0])).find(s => s.includes('generate.success'));
+        expect(JSON.parse(line!)).toMatchObject({
+            subjectKind: 'guest',
+            usedModel: DEFAULT_GEMINI_MODEL,
+            guestPolicy: { modelDowngradedFrom: 'gemini-4-carbon', thinkingLoweredFrom: 'high' },
+        });
+        expect(line).not.toContain('秘密のプロンプト本文');
+    });
+
+    it('下げていない要求の計器ログには guestPolicy を付けない', async () => {
+        await post(baseBody());
+        const line = consoleLog.mock.calls.map(c => String(c[0])).find(s => s.includes('generate.success'));
+        expect(JSON.parse(line!)).not.toHaveProperty('guestPolicy');
+    });
+
+    it('400: 未ログインのプロンプト長の上限 (100,000 字) 超。Gemini も上限カウントも触らない', async () => {
+        const res = await post(guestBody({ content: 'あ'.repeat(GUEST_MAX_PROMPT_CONTENT_CHARS + 1) }));
+        expect(res.status).toBe(400);
+        const json = await res.json();
+        expect(json.error).toBe('invalid_request');
+        expect(json.message).toContain('ログイン');
+        expect(doubles.generateContent).not.toHaveBeenCalled();
+        expect(doubles.rateDocs.size).toBe(0);
+        // 境界: ちょうどは通る
+        expect((await post(guestBody({ content: 'あ'.repeat(GUEST_MAX_PROMPT_CONTENT_CHARS) }))).status).toBe(200);
+    });
+
+    it('ログイン利用者には未ログインの上限を掛けない (長いプロンプト・高いモデル・思考 high)', async () => {
+        doubles.verifyIdToken.mockResolvedValue({ uid: 'uid-1' });
+        const res = await post({
+            ...baseBody(),
+            storagePath: 'audio/uid-1/mine.mp3',
+            prompt: { name: '議事録', content: 'あ'.repeat(GUEST_MAX_PROMPT_CONTENT_CHARS + 1), model: 'gemini-4-neon', thinkingLevel: 'high' },
+        }, { authorization: 'Bearer good' });
+        expect(res.status).toBe(200);
+        expect(await res.json()).toMatchObject({ usedModel: 'gemini-4-neon', thinkingLevel: 'HIGH' });
+        const line = consoleLog.mock.calls.map(c => String(c[0])).find(s => s.includes('generate.success'));
+        expect(JSON.parse(line!)).not.toHaveProperty('guestPolicy');
+    });
+
+    it('429: IP を替えても未ログイン全体の上限で止まる。ログイン利用者は通る', async () => {
+        doubles.configData = { rateLimit: { documentsPerHour: 50, guestTotalPerHour: 2, guestTotalPerDay: 100 } };
+        expect((await post(baseBody(), { 'x-forwarded-for': '203.0.113.1' })).status).toBe(200);
+        expect((await post(baseBody(), { 'x-forwarded-for': '203.0.113.2' })).status).toBe(200);
+        const res = await post(baseBody(), { 'x-forwarded-for': '203.0.113.3' });
+        expect(res.status).toBe(429);
+        const json = await res.json();
+        expect(json.error).toBe('rate_limited');
+        expect(json.message).toContain('ログイン');
+        expect(res.headers.get('retry-after')).toBe(String(json.retryAfterSec));
+        expect(doubles.generateContent).toHaveBeenCalledTimes(2);
+
+        doubles.verifyIdToken.mockResolvedValue({ uid: 'uid-1' });
+        const loggedIn = await post({ ...baseBody(), storagePath: 'audio/uid-1/mine.mp3' }, { authorization: 'Bearer good' });
+        expect(loggedIn.status).toBe(200);
+    });
+});
+
 describe('validateRequestBody', () => {
     it('契約の形をそのまま返す', () => {
         expect(validateRequestBody(baseBody())).toEqual(baseBody());
+    });
+    it('モデル未指定は保存表現の default に揃える', () => {
+        const { model: _model, ...promptWithoutModel } = baseBody().prompt;
+        expect(validateRequestBody({ ...baseBody(), prompt: promptWithoutModel }).prompt.model).toBe('default');
+        expect(validateRequestBody({ ...baseBody(), prompt: { ...baseBody().prompt, model: ' default ' } }).prompt.model).toBe('default');
+        expect(validateRequestBody({ ...baseBody(), prompt: { ...baseBody().prompt, model: 'gemini-4-neon' } }).prompt.model).toBe('gemini-4-neon');
+    });
+    it('選択肢に無いモデルは 400', () => {
+        expect(() => validateRequestBody({ ...baseBody(), prompt: { ...baseBody().prompt, model: 'gemini-9-ultra' } }))
+            .toThrow(expect.objectContaining({ code: 'invalid_request', status: 400 }));
     });
     it('長すぎるプロンプトは 400', () => {
         expect(() => validateRequestBody({ ...baseBody(), prompt: { ...baseBody().prompt, content: 'a'.repeat(200_001) } }))
