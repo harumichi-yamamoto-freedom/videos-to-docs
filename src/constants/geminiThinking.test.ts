@@ -138,6 +138,13 @@ describe('Gemini 4 系・3.1 Pro の思考レベル対応 (2026-12-11)', () => {
         expect(resolveThinkingLevelForModel('high', model)).toBe('HIGH');
     });
 
+    it('Gemini Helium は ID に gemini-4- が付かないが default/low/medium/high を同じく解決する (2026-12-19)', () => {
+        expect(resolveThinkingLevelForModel('default', 'gemini-helium')).toBe('MEDIUM');
+        expect(resolveThinkingLevelForModel('low', 'gemini-helium')).toBe('LOW');
+        expect(resolveThinkingLevelForModel('medium', 'gemini-helium')).toBe('MEDIUM');
+        expect(resolveThinkingLevelForModel('high', 'gemini-helium')).toBe('HIGH');
+    });
+
     it('前方一致により将来の Gemini 4 系モデルにも適用する', () => {
         expect(resolveThinkingLevelForModel('high', 'gemini-4-future-preview')).toBe('HIGH');
     });
