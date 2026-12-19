@@ -72,7 +72,8 @@ describe('ModelComparisonTable: Gemini 4 世代と表幅 (2026-12-11)', () => {
         const markup = renderToStaticMarkup(
             <ModelComparisonTable selectedModel="default" />,
         );
-        expect(markup).toContain('おまかせ（現在: Gemini 4 Hydrogen）');
+        expect(markup).toContain('おまかせ（現在: Gemini Helium）');
+        expect(markup).toContain('Gemini Helium');
         expect(markup).toContain('Gemini 4 Hydrogen');
         expect(markup).toContain('Gemini 4 Neon');
         expect(markup).toContain('Gemini 4 Carbon');

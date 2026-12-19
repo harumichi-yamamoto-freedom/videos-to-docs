@@ -432,7 +432,8 @@ describe('未ログインの上限 (監査 H-4: 未認証の経路から高額�
     });
 
     it('既定モデル以下の単価のモデルは指定どおり', async () => {
-        for (const model of ['gemini-3.8-flash', 'gemini-3.5-flash-lite', 'gemini-2.5-flash-lite']) {
+        // gemini-4-hydrogen は既定の gemini-helium と同額なので下げない (2026-12-19)
+        for (const model of ['gemini-4-hydrogen', 'gemini-3.8-flash', 'gemini-3.5-flash-lite', 'gemini-2.5-flash-lite']) {
             doubles.generateContent.mockClear();
             const res = await post(guestBody({ model }));
             expect(res.status).toBe(200);

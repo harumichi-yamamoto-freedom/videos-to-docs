@@ -362,6 +362,7 @@ describe('getModelComboboxKeyTransition', () => {
 describe('思考レベルのモデル対応', () => {
     it('Gemini 4 系・3.8 Flash・3.1 Pro は対応、Flash Lite / 2.5 系は非対応として扱う', () => {
         expect(supportsThinkingLevel(GEMINI_DEFAULT_MODEL_SENTINEL)).toBe(true);
+        expect(supportsThinkingLevel('gemini-helium')).toBe(true);
         expect(supportsThinkingLevel('gemini-4-hydrogen')).toBe(true);
         expect(supportsThinkingLevel('gemini-4-neon')).toBe(true);
         expect(supportsThinkingLevel('gemini-4-carbon')).toBe(true);
@@ -628,14 +629,21 @@ describe('Gemini 4 世代の追加と★の再基準化 (2026-12-11)', () => {
         return option.benchmark;
     };
 
-    it('Gemini 4 Hydrogen が先頭の選択肢かつ既定モデルで、Gemini 4 系 3 モデルが上位に並ぶ', () => {
-        expect(GEMINI_MODEL_OPTIONS.slice(0, 3).map(o => o.value)).toEqual([
+    it('Gemini Helium が先頭の選択肢かつ既定モデルで、Hydrogen と Gemini 4 系がその下に並ぶ (2026-12-19)', () => {
+        expect(GEMINI_MODEL_OPTIONS.slice(0, 4).map(o => o.value)).toEqual([
+            'gemini-helium',
             'gemini-4-hydrogen',
             'gemini-4-neon',
             'gemini-4-carbon',
         ]);
-        expect(DEFAULT_GEMINI_MODEL).toBe('gemini-4-hydrogen');
-        expect(resolveGeminiModel('default')).toBe('gemini-4-hydrogen');
+        expect(DEFAULT_GEMINI_MODEL).toBe('gemini-helium');
+        expect(resolveGeminiModel('default')).toBe('gemini-helium');
+        expect(getGeminiModelLabel('default')).toBe('おまかせ（Gemini Helium）');
+        expect(getGeminiModelLabel('gemini-helium')).toBe('Gemini Helium');
+        expect(getGeminiPricingLabelShort('gemini-helium')).toBe('入力 $1.50 / 出力 $7.50');
+        // Hydrogen は選べるまま残し、保存済みの指定はそのまま Hydrogen で呼ぶ（読み替えない）
+        expect(resolveGeminiModel('gemini-4-hydrogen')).toBe('gemini-4-hydrogen');
+        expect(isAllowedGeminiModel('gemini-4-hydrogen')).toBe(true);
         expect(getGeminiModelLabel('gemini-4-hydrogen')).toBe('Gemini 4 Hydrogen');
         expect(getGeminiPricingLabelShort('gemini-4-hydrogen')).toBe('入力 $1.50 / 出力 $7.50');
         expect(getGeminiPricingLabelShort('gemini-4-neon')).toBe('入力 $3.00 / 出力 $15.00');
@@ -645,6 +653,7 @@ describe('Gemini 4 世代の追加と★の再基準化 (2026-12-11)', () => {
     it('プロモ価格の注記は 3.8 Flash（および読み替え元の 3.7）に付き、Gemini 4 系や既定には付かない', () => {
         expect(hasIntroductoryPricing('gemini-3.8-flash')).toBe(true);
         expect(hasIntroductoryPricing('gemini-3.7-flash')).toBe(true);
+        expect(hasIntroductoryPricing('gemini-helium')).toBe(false);
         expect(hasIntroductoryPricing('gemini-4-hydrogen')).toBe(false);
         expect(hasIntroductoryPricing('gemini-4-neon')).toBe(false);
         expect(hasIntroductoryPricing('gemini-4-carbon')).toBe(false);
@@ -655,14 +664,16 @@ describe('Gemini 4 世代の追加と★の再基準化 (2026-12-11)', () => {
     it('★は Gemini 4 Neon/Carbon を最上位(5/5)として世代・クラス順に単調に並ぶ', () => {
         expect(stars('gemini-4-carbon')).toMatchObject({ recognitionQuality: 5, analysisQuality: 5 });
         expect(stars('gemini-4-neon')).toMatchObject({ recognitionQuality: 5, analysisQuality: 5 });
+        expect(stars('gemini-helium')).toMatchObject({ recognitionQuality: 5, analysisQuality: 4 });
         expect(stars('gemini-4-hydrogen')).toMatchObject({ recognitionQuality: 5, analysisQuality: 4 });
         expect(stars('gemini-3.8-flash')).toMatchObject({ recognitionQuality: 4, analysisQuality: 4 });
         expect(stars('gemini-3.1-pro-preview').analysisQuality).toBe(3);
         expect(stars('gemini-3.5-flash-lite').analysisQuality).toBe(2);
         expect(stars('gemini-2.5-flash-lite').analysisQuality).toBe(1);
 
-        // 世代順の単調性: 4 Hydrogen → 3.8 Flash → 3.5 Flash Lite → 2.5 Flash Lite
+        // 世代順の単調性: Helium → 4 Hydrogen → 3.8 Flash → 3.5 Flash Lite → 2.5 Flash Lite
         const mainstreamGenerations = [
+            'gemini-helium',
             'gemini-4-hydrogen',
             'gemini-3.8-flash',
             'gemini-3.5-flash-lite',
@@ -684,7 +695,10 @@ describe('Gemini 4 世代の追加と★の再基準化 (2026-12-11)', () => {
         expect(topTies.map(o => o.value)).toEqual(['gemini-4-neon', 'gemini-4-carbon']);
     });
 
-    it('Gemini 4 系は Hydrogen < Neon < Carbon の順に体感処理時間が長くなる', () => {
+    it('Gemini 4 系は Hydrogen < Neon < Carbon の順に体感処理時間が長くなり、Helium は Neon より速い', () => {
+        expect(stars('gemini-helium').estimatedSeconds).toBeLessThan(
+            stars('gemini-4-neon').estimatedSeconds,
+        );
         expect(stars('gemini-4-hydrogen').estimatedSeconds).toBeLessThan(
             stars('gemini-4-neon').estimatedSeconds,
         );

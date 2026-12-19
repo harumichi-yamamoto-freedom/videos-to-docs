@@ -100,6 +100,7 @@ describe('GeminiServerClient.generate — inline', () => {
     });
 
     it.each([
+        ['gemini-helium', 'default', 'MEDIUM', 'SDK_MEDIUM'],
         ['gemini-4-hydrogen', 'low', 'LOW', 'SDK_LOW'],
         ['gemini-4-neon', 'default', 'MEDIUM', 'SDK_MEDIUM'],
         ['gemini-4-carbon', 'high', 'HIGH', 'SDK_HIGH'],

@@ -11,23 +11,27 @@ export interface GeminiModelPricing {
 }
 
 // 各モデルのベンチマーク評価。当サービス（音声/動画 → 文書）で重要な軸に絞っている。
-// ★は「現時点の最上位モデルを5とした相対評価」。新世代が出たら全体を再基準化する（最終再基準化: 2026-12-11、Gemini 4 世代追加時）。
+// ★は「現時点の最上位モデルを5とした相対評価」。新世代が出たら全体を再基準化する（最終再基準化: 2026-12-11、Gemini 4 世代追加時。
+// 2026-12-19 の Gemini Helium 追加では最上位（Neon / Carbon）が変わらないため再基準化していない）。
 //
 // recognitionQuality（動画・音声の認識力）: ★1〜5
 //   Gemini 4 / 3 系は公式に独立の音声ベンチを公開していないため、公式ドキュメントおよびモデルカードの
 //   マルチモーダル理解（動画・図表・ドキュメント統合、Agentic video understanding 対応有無）で相対順位を決める。
-//   - Gemini 4 系（Carbon / Neon / Hydrogen）: 統合 1M コンテキスト・Agentic video understanding 対応・
+//   - Gemini 4 系（Carbon / Neon / Hydrogen）と Gemini Helium: 統合 1M コンテキスト・Agentic video understanding 対応・
 //     マルチモーダル知識業務の根拠整合性を強化（Hydrogen は 3.8 Flash 比で誤生成を 5 倍以上削減） → ★5
 //   - Gemini 3.8 Flash: LVBench 87.1 / CharXiv 86.2（3.x Flash 世代最上位、Gemini 4 登場に伴い相対 ★4）
 //   - Gemini 3.1 Pro (Preview): 前世代 Pro プレビュー → ★4
 //   - Gemini 3.5 Flash Lite: 軽量マルチモーダル → ★3
 //   - Gemini 2.5 Flash Lite: Gemini 2.5 技術レポート (arxiv:2507.06261) の従来評価を据え置き → ★2
-//   出典: Gemini Developer API Docs（aistudio.google.com/docs/models, choosing-a-model, whats-new-gemini-4-*、2026-12-11 取得）。
+//   出典: Gemini Developer API Docs（aistudio.google.com/docs/models, choosing-a-model, whats-new-gemini-4-*、2026-12-11 取得。
+//   Helium は models/gemini-helium, whats-new-gemini-helium, choosing-a-model を 2026-12-19 取得）。
 //
 // analysisQuality（分析・出力品質）: ★1〜5
 //   Gemini 4 世代の公式位置づけおよび Artificial Analysis Intelligence Index（2026-12 時点の推論あり評価）をもとに相対評価:
 //   - Gemini 4 Carbon / Neon: フロンティア推論クラス（AA Intelligence Index ≈60〜62）→ ★5
-//   - Gemini 4 Hydrogen / 3.8 Flash: 汎用主力・高速推論クラス（Hydrogen は AA Index 51〜54・誤生成 5 倍以上削減）→ ★4
+//   - Gemini Helium / 4 Hydrogen / 3.8 Flash: 汎用主力・高速推論クラス（Hydrogen は AA Index 51〜54・誤生成 5 倍以上削減）→ ★4
+//     Helium（2026-12-18 GA）は公式に Hydrogen の後継・「Neon は Helium より深い推論」とあるため Neon 未満の ★4。
+//     外部の評価値は 2026-12-19 時点で未確認。
 //   - Gemini 3.1 Pro (Preview): 前世代 Pro プレビュー → ★3
 //   - Gemini 3.5 Flash Lite: 軽量モデル → ★2
 //   - Gemini 2.5 Flash Lite: 旧世代軽量モデル → ★1
@@ -39,7 +43,7 @@ export interface GeminiModelPricing {
 //   - 出力: 約 3,000 tokens 想定（A4 1〜2枚相当）
 //   - 公式 Choosing a model の速度区分および Artificial Analysis 出力速度実測:
 //     - 2.5 Flash Lite / 3.5 Flash Lite: Fastest（30s / 34s → ★5）
-//     - 3.8 Flash / 4 Hydrogen: Fast（41s / 45s、Hydrogen は 155〜185 tok/s・既定 medium 思考想定 → ★4）
+//     - 3.8 Flash / 4 Hydrogen / Helium: Fast（41s / 45s / 45s、Helium は数値未公表のため Hydrogen と同値、Hydrogen は 155〜185 tok/s・既定 medium 思考想定 → ★4）
 //     - 4 Neon / 3.1 Pro Preview: Moderate（65s / 70s、Neon は 100〜110 tok/s → ★3）
 //     - 4 Carbon: Deliberate（90s、55〜57 tok/s・深い思考トークン消費 → ★2）
 //   表示時は ModelComparisonTable 内の speedRatingFromSeconds で★に変換。
@@ -58,7 +62,7 @@ export interface GeminiModelOption {
     benchmark?: GeminiModelBenchmark;
 }
 
-export const DEFAULT_GEMINI_MODEL = 'gemini-4-hydrogen';
+export const DEFAULT_GEMINI_MODEL = 'gemini-helium';
 export const GEMINI_DEFAULT_MODEL_SENTINEL = 'default';
 
 /**
@@ -133,9 +137,26 @@ export function resolveGeminiModel(model?: string | null): string {
 // 配列順 = ドロップダウン・比較表での表示順。新しい世代・実用途で推奨度の高いモデルを上に並べる。
 export const GEMINI_MODEL_OPTIONS: GeminiModelOption[] = [
     {
+        value: 'gemini-helium',
+        label: 'Gemini Helium',
+        description: 'Google最新の汎用主力モデル（2026-12-18 GA、4 Hydrogen の公式後継）。動画・音声・PDF入力対応、統合1Mコンテキスト。Hydrogen と同額で、速度と出力効率を改善',
+        pricing: {
+            inputPerMTok: 1.5,
+            outputPerMTok: 7.5,
+        },
+        benchmark: {
+            recognitionQuality: 5,
+            analysisQuality: 4,
+            // 公式 Choosing a model の速度区分は Hydrogen と同じ Fast（「Hydrogen より高速」と記載があるが数値は未公表）。
+            // 2026-12-19 時点で外部の実測値が無いため、Hydrogen と同じ 45s に据え置く（★4）。
+            estimatedSeconds: 45,
+            recommendedFor: '動画・音声→文書の総合おすすめ。現行の既定モデル（おまかせ）',
+        },
+    },
+    {
         value: 'gemini-4-hydrogen',
         label: 'Gemini 4 Hydrogen',
-        description: 'Google最新の汎用主力モデル（2026-11-12 GA）。動画・音声・PDF入力対応、統合1Mコンテキスト。3.8 Flash比で誤生成（ハルシネーション）を5倍以上削減し、高速かつ高信頼',
+        description: '前の汎用主力モデル（2026-11-12 GA、後継は Gemini Helium）。動画・音声・PDF入力対応、統合1Mコンテキスト。3.8 Flash比で誤生成（ハルシネーション）を5倍以上削減',
         pricing: {
             inputPerMTok: 1.5,
             outputPerMTok: 7.5,
@@ -145,7 +166,7 @@ export const GEMINI_MODEL_OPTIONS: GeminiModelOption[] = [
             analysisQuality: 4,
             // 出力 155〜185 tok/s（Artificial Analysis 2026-12）。当アプリ既定の思考レベル medium で 45s 想定（★4）。
             estimatedSeconds: 45,
-            recommendedFor: '動画・音声→文書の総合おすすめ。現行の既定モデル（おまかせ）',
+            recommendedFor: '前の既定モデル。Helium へ切り替える前と同じ結果を得たい場合',
         },
     },
     {
@@ -183,7 +204,7 @@ export const GEMINI_MODEL_OPTIONS: GeminiModelOption[] = [
     {
         value: 'gemini-3.8-flash',
         label: 'Gemini 3.8 Flash',
-        description: '前世代のFlash（2026-09-02 GA）。動画・音声・PDF入力対応、1Mコンテキスト。2026-12-31までプロモ価格、2027-01-01以降は 4 Hydrogen と同額（$1.50/$7.50）',
+        description: '前世代のFlash（2026-09-02 GA）。動画・音声・PDF入力対応、1Mコンテキスト。2026-12-31までプロモ価格、2027-01-01以降は Helium / 4 Hydrogen と同額（$1.50/$7.50）',
         // ⚠️ プロモ価格: 2026-12-31 まで。2027-01-01 から入力 $1.50 / 出力 $7.50 に倍額（公式料金表に明記）。
         pricing: {
             inputPerMTok: 0.75,
@@ -194,7 +215,7 @@ export const GEMINI_MODEL_OPTIONS: GeminiModelOption[] = [
             analysisQuality: 4,
             // 出力 ≈302 tok/s・TTFT 13.3s（Artificial Analysis 2026-09-03）。思考レベルは low/medium/high（minimal 不可）。
             estimatedSeconds: 41,
-            recommendedFor: '年内プロモ価格でコストを抑えたい場合・前世代互換（2027/1以降は 4 Hydrogen と同額）',
+            recommendedFor: '年内プロモ価格でコストを抑えたい場合・前世代互換（2027/1以降は Helium / 4 Hydrogen と同額）',
         },
     },
     {
